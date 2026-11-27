@@ -1,6 +1,6 @@
 # CashTon Project Status & Architecture Ledger
 
-Last Updated: 2026-11-19
+Last Updated: 2026-11-27
 
 ---
 
@@ -17,7 +17,9 @@ Last Updated: 2026-11-19
 | **Phase 5** | **Affiliate Tracking & Redirect Engine** | **COMPLETED** | `AffiliateClick` model and migration deployed (`20261120170000_create_affiliate_click`). CSPRNG opaque tracking IDs (`clk_...`), server-side destination resolution, open-redirect defense, rate limiting, duplicate redirect handling, and Admin analytics & summary endpoints. 33/33 integration tests passed. |
 | **Phase 6** | **Affiliate Network Integration & Conversion Tracking** | **COMPLETED** | Multi-network postbacks (`FLIPKART`, `CUELINKS`, `ADMITAD`, `EARNKARO`, `GENERIC`), click attribution, `Conversion` model & migration deployed (`20261123120000_create_conversions`), idempotent deduplication (`@@unique([provider, externalTransactionId])`), lifecycle state machine, atomic wallet crediting on `CONFIRMED`, atomic reversals on `REVERSED`, UNMATCHED conversion manual reconciliation, and 41/41 tests passed. |
 | **Phase 7** | **Campaign Engine & Cashback Lifecycle Completion** | **COMPLETED** | Admin Campaign CRUD, deterministic 4-level campaign selection hierarchy (Deal -> Merchant -> Network -> Global), Decimal precision & ROUND_HALF_UP rounding, immutable snapshots in Conversion records, end-to-end cashback lifecycle integration (PENDING -> APPROVED -> CONFIRMED [atomic wallet credit] -> REVERSED [atomic balance reversal]), soft-deactivation protection. 31/31 automated tests passed. |
-| **Phase 8** | **Payout Processing Engine** | **PLANNED** | Admin payout queue approval workflows, batch bank transfers, and withdrawal processing. |
+| **Phase 8** | **Withdrawal & Payout Engine** | **COMPLETED** | AES-256-GCM bank/UPI encryption & masking, ₹250–₹1,000,000 withdrawals, atomic wallet debit, admin approve/complete/reject + `PAYOUT_REFUND`, shared-secret payout webhook stub, RLS/PostgREST lockdown (`20261125120000_lock_down_public_postgrest_rls`). |
+| **Phase 8.1** | **Full End-to-End Integration Verification** | **COMPLETED** | Independent two-run uninterrupted E2E lifecycle (`R1` & `R2`: click -> 307 redirect -> campaign hierarchy & immutable snapshot -> hold/release -> payout PAID -> reversal/₹260 debt -> FIFO recovery -> rejection/PAYOUT_REFUND -> 10-row `WalletTransaction` ledger reconstruction at `₹0.00` variance), `16/16` Phase F checks, and `153/153` QA suite passed on RLS-locked Docker staging (`cashton_test`, `13/13` migrations); live Supabase RLS/Storage/Realtime verified read-only (`401` PostgREST). |
+| **Phase 8.2** | **Hardening, Encryption & Recovery Verification** | **COMPLETED** | Fixed malformed conversion payload HTTP 500 -> 400 across `GENERIC`, `ADMITAD`, and `CUELINKS` adapters (`scripts/test-conversion-validation.mjs`, `13/13` scenarios / `12` suite checks passed); re-verified `153/153` QA audit suite & `npx next build --webpack` (`35/35` routes); verified decryptability of encrypted `PayoutDetails` (`11/11` bank, `12/12` UPI snapshot; `26/26` live GCM) & documented `PAYOUT_ENCRYPTION_KEY` rotation procedure; completed isolated restore drill of `backup/recovery_point_pre_rls_20261125T1140Z.json`. |
 
 ---
 
@@ -414,10 +416,13 @@ Last Updated: 2026-11-19
 |---|---|:---:|:---:|
 | **Prisma Schema Validation** | `npx prisma validate --config prisma7.config.ts` | **PASS** (Exit 0) | 100% |
 | **Prisma Client Generation** | `npx prisma generate --config prisma7.config.ts` | **PASS** (Exit 0) | 100% |
-| **Prisma Migration Status** | `npx prisma migrate status --config prisma7.config.ts` | **PASS** (10 applied, 0 drift) | 100% |
+| **Prisma Migration Status** | `npx prisma migrate status --config=prisma7.config.ts` | **PASS** (`13` applied, `0` drift on Supabase & Docker `cashton_test`) | 100% |
 | **TypeScript Typecheck** | `npx tsc --noEmit` | **PASS** (0 errors) | 100% |
 | **ESLint Static Analysis** | `npm run lint` | **PASS** (0 errors, 0 warnings) | 100% |
-| **Next.js Production Build** | `npx next build --webpack` | **PASS** (31/31 routes compiled) | 100% |
+| **Next.js Production Build** | `npx next build --webpack` | **PASS** (35/35 routes compiled; Turbopack `next build` hit PostCSS worker panic on retry) | 100% |
+| **Phase 8.1 Two-Pass Financial E2E & Ledger Audit** | Two-run E2E (`R1` & `R2`) + Ledger Reconstruction + Phase F | **PASS** (10/10 ledger rows reconciled, `₹0.00` variance, 16/16 Phase F checks, Docker `cashton_test`) | **100%** |
+| **Consolidated QA & Security Audit Matrix** | `node --env-file=.env.local --loader ./scripts/qa-audit/loader.mjs scripts/qa-audit/run-all-audits.mjs` | **PASS** (**153 / 153 scenarios across 8 disciplines passed**, Docker staging `cashton_test`) | **100%** |
+| **Conversion Validation & Adapter Suite** | `node --env-file=.env.local --loader ./scripts/qa-audit/loader.mjs scripts/test-conversion-validation.mjs` | **PASS** (**13 / 13 scenarios across 12 suite checks passed**, Docker staging `cashton_test`) | **100%** |
 | **Phase 7 Campaign & Lifecycle Suite** | `node scripts/test-phase7.mjs` | **PASS** (31/31 scenarios passed) | **100%** |
 | **Phase 6 Network & Conversion Suite** | `node scripts/test-phase6.mjs` | **PASS** (41/41 scenarios passed) | **100%** |
 | **Phase 5 Click & Redirect Suite** | `node scripts/test-phase5.mjs` | **PASS** (33/33 scenarios passed) | **100%** |
@@ -429,7 +434,22 @@ Last Updated: 2026-11-19
 
 ## 9. Remaining Limitations & Next Phase Dependencies
 - **Automated Network Pull/Feed Sync**: Webhook ingestion operates cleanly in real time. Batch conversion report polling (CSV/API feeds) is managed via cron/scheduled automations.
-- **Automated Payout Disbursements**: While confirmed cashback credits the wallet, actual bank payout processing, withdrawal request approvals, and payment gateway transfers are owned by Phase 8.
+- **Live Payment Gateway Disbursements**: Manual payout processing (`MANUAL`) and HMAC-SHA256 external webhook stubs (`CASHFREE` / `RAZORPAYX`) are complete; live payment provider SDK disbursements await real vendor credentials and protocol integration.
+- **Admin Payout-Details Verification Endpoint**: `PayoutDetails.status` resets to `PENDING` on edit and must be `VERIFIED` before withdrawals; dedicated `/api/admin/payout-details/[id]/verify` API & UI remain pending (verified via DB in Phase 8.1).
+- **Backup, Schema & Migration-History Distinction**:
+  - `backup/recovery_point_pre_rls_20261125T1140Z.json` (`SHA-256: df635f91770270164b417da9080ac1cccd837e9d7d57c46bc4391fb4037ad775`) is a **data + enum metadata JSON snapshot only** (zero `CREATE TABLE`, FK, index, or RLS DDL) captured immediately **before** RLS lockdown. Consequently, its `_prisma_migrations` array records only **`12` pre-RLS migrations**, whereas the current schema & live/staging DBs run **`13` migrations** (including `20261125120000_lock_down_public_postgrest_rls`).
+  - An isolated restore drill into temporary Docker database `cashton_restore_drill_temp` (schema dumped first, all 14 tables & exact row counts loaded, `23/23` `PayoutDetails` GCM ciphertexts intact, temp DB dropped) succeeded. Production recovery into a blank database must apply all **`13` Prisma migrations first** (establishing schema DDL + RLS) and restore only the **`13` application tables** (leaving the 13-row `_prisma_migrations` history intact rather than overwriting it with the 12-row pre-RLS array). No committed automated CLI restore script (`scripts/restore-backup.mjs`) exists yet.
+- **`supabase_admin` Future-Table Default Privileges & Safe Control**:
+  - `pg_default_acl` verification confirms schema owner `postgres` (Prisma migrations) excludes `anon`/`authenticated`, **but** Supabase internal role `supabase_admin` retains default `public` schema grants to `anon` and `authenticated` (`tables`/`sequences`/`functions`), and PostgreSQL does not auto-enable RLS on newly created tables.
+  - **Safe Control (without altering Supabase-managed `supabase_admin` internal roles directly):** Enforce the standing DDL migration checklist (enable RLS, revoke `anon`/`authenticated`, attach `RESTRICTIVE` deny-all policy on every new `public` table) **plus** execute a mandatory post-migration / post-Studio catalog audit (`pg_class.relrowsecurity = true`, `pg_policies`, `information_schema.table_privileges` verifying `0` `anon`/`authenticated`/`PUBLIC` privileges in `public`).
+- **Supabase Auth Test Identities & Historical Live Audit Rows**:
+  - All Phase 8.1 financial writes executed strictly against isolated Docker `cashton_test` (`12`-user baseline restored cleanly after both `R1` and `R2`). However, because `@supabase/ssr` Auth calls `NEXT_PUBLIC_SUPABASE_URL` (`bcjvdrzfccfddtijsqml`), Phase 8.1 setup created `6` synthetic `phase81_smoke_*@example.com` identities in Supabase `auth.users` (`3` from an initial aborted attempt + `3` from the passing run; `182` `@example.com` total Auth users), all with zero linked rows in any `public` table. Intentionally retained during non-mutating verification for clean GoTrue Admin API / Dashboard pruning before launch.
+  - Separately, `57` `@example.com` rows in `public."User"` (`2026-11-17`–`2026-11-25`) and `4` `Conversion` rows (`2026-11-24`) from pre-RLS/audit runs remain in primary Supabase (`0` `Payout` rows, `0` `PHASE81_SMOKE_*` rows). Live Supabase Storage (`0` buckets, `10/10` tables RLS-enabled) and Realtime (`0` published tables, `realtime.messages` RLS-enabled) showed no public data exposure.
+- **Key Rotation & Versioning Support (`PAYOUT_ENCRYPTION_KEY`)**: All `PayoutDetails` ciphertexts use 3-part AES-256-GCM (`iv:authTag:ciphertext`) under a single `PAYOUT_ENCRYPTION_KEY` without a version prefix (`v1:` / `v2:`); existing backup records (`11/11` bank, `12/12` UPI) verified decryptable. Rotating the key (recommended before production customer launch) requires either a maintenance window with coordinated re-encryption or an explicitly approved dual-key versioned envelope (`v2:` + fallback read) enhancement.
+- **Conversion Payload Hardening (`Phase 8.2`)**: Missing, empty, or wrong-type `externalTransactionId`, missing required status, invalid amounts/currency, malformed/non-object JSON, and invalid query/form payloads now deterministically return HTTP `400` (`ConversionServiceError`) across `GENERIC`, `ADMITAD`, and `CUELINKS` adapters (`1024 * 1024`-byte post-read guard also enforces HTTP `413`), while unexpected internal errors stay HTTP `500` and disabled providers stay HTTP `503`.
+- **Stage 2 Housekeeping Record (Phase 8.1)**:
+  - *Encryption during RLS exposure window (`2026-11-19 05:30:10 UTC` – `2026-11-25 11:41:03 UTC`):* Bank account encryption launched in `efb1fea`; UPI encryption launched 28 min later in `ffe233b`. `100%` of captured backup rows (`2026-11-24`–`2026-11-25`) and live DB `PayoutDetails` (`12/12` bank, `14/14` UPI) are AES-256-GCM encrypted, though PostgREST `anon` access could read metadata (`accountHolderName`, `bankName`, `ifscCode`, `last4`) and ciphertexts until `20261125120000_lock_down_public_postgrest_rls`. Historical Free-plan PostgREST access logs are unavailable.
+  - *Exceptional push to `origin/main`:* Commits pushed in `143ff65..0dc10b3` and `0dc10b3..5fa5e4a` were explicitly authorized by the user in session on `2026-11-25`.
 - **Frontend Campaign & Conversion Views**: Campaign management and detailed conversion analytics are fully operational via Admin APIs and User Wallet Summaries; dedicated administrative UI tables will be completed in Phase 11.
 
 ### Accepted & Documented Platform Limitations (Not Pending Fixes)
@@ -439,8 +459,6 @@ Last Updated: 2026-11-19
 ---
 
 ## 10. Recommended Next Phase
-- **Phase 8: Payout Processing Engine**
-  - User withdrawal request workflows.
-  - Minimum withdrawal limits and payout verification.
-  - Bank and UPI payout disbursement queue.
-  - Batch payout file generation or automated payment gateway integration.
+- **Phase 9: Notifications & Automation**
+  - Transactional email provider integration (`email.service.ts`) for cashback confirmations, withdrawal status updates, and security alerts.
+  - Scheduled cron orchestration for hold-back maturation (`/api/cron/hold-release`) and Flipkart report polling (`/api/cron/flipkart-reports`).

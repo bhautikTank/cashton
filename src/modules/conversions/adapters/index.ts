@@ -1,5 +1,6 @@
 import { AffiliateProvider } from "@/src/generated/prisma/client";
 import type { AffiliateNetworkAdapter } from "./types";
+import { ConversionServiceError } from "../errors";
 import { CuelinksAdapter } from "./cuelinks.adapter";
 import { AdmitadAdapter } from "./admitad.adapter";
 import { GenericAdapter } from "./generic.adapter";
@@ -23,15 +24,23 @@ export function getAdapter(provider: AffiliateProvider | string): AffiliateNetwo
     case "GENERIC":
       return genericAdapter;
     case "FLIPKART":
-      throw new Error(
-        "Flipkart does not support postback webhooks. It is pull-only via the Flipkart Reports API (af_report_ref). Use the scheduled polling service."
+      throw new ConversionServiceError(
+        "Flipkart does not support postback webhooks. It is pull-only via the Flipkart Reports API (af_report_ref). Use the scheduled polling service.",
+        "UNSUPPORTED_PROVIDER",
+        400
       );
     case "EARNKARO":
-      throw new Error(
-        "EarnKaro has no confirmed public postback/webhook developer integration."
+      throw new ConversionServiceError(
+        "EarnKaro has no confirmed public postback/webhook developer integration.",
+        "UNSUPPORTED_PROVIDER",
+        400
       );
     default:
-      throw new Error(`Unsupported affiliate network provider: ${provider}`);
+      throw new ConversionServiceError(
+        `Unsupported affiliate network provider: ${provider}`,
+        "UNSUPPORTED_PROVIDER",
+        400
+      );
   }
 }
 

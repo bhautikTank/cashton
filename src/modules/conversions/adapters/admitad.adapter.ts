@@ -7,8 +7,12 @@ import type {
 import {
   extractClickIdFromText,
   getQueryParam,
-  parseFormEncoded,
   safeEqual,
+  parseWebhookBodyRecord,
+  extractRequiredExternalTransactionId,
+  parseMonetaryAmountField,
+  parseAndMapRequiredStatus,
+  parseOptionalCurrencyField,
 } from "./types";
 import { AffiliateProvider, ConversionStatus } from "@/src/generated/prisma/client";
 
@@ -122,68 +126,71 @@ export class AdmitadAdapter implements AffiliateNetworkAdapter {
     rawBody: string | Record<string, unknown>,
     queryParams?: Record<string, string> | URLSearchParams
   ): NormalizedConversionPayload {
-    let body: Record<string, unknown> = {};
+    const body = parseWebhookBodyRecord(rawBody, { allowFormEncoded: true });
 
-    if (typeof rawBody === "string") {
-      const trimmed = rawBody.trim();
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        try {
-          body = JSON.parse(trimmed);
-        } catch {
-          body = parseFormEncoded(trimmed);
-        }
-      } else if (trimmed.length > 0) {
-        body = parseFormEncoded(trimmed);
-      }
-    } else if (typeof rawBody === "object" && rawBody !== null) {
-      body = rawBody;
-    }
-
-    // externalTransactionId: action_id or order_id
-    const externalTransactionId =
-      (body.action_id as string) ||
-      (body.order_id as string) ||
-      (body.id as string) ||
-      getQueryParam(queryParams, "action_id") ||
-      getQueryParam(queryParams, "order_id") ||
-      getQueryParam(queryParams, "id");
-
-    if (!externalTransactionId) {
-      throw new Error("Missing Admitad externalTransactionId (action_id / order_id)");
-    }
+    const externalTransactionId = extractRequiredExternalTransactionId(
+      [
+        body.action_id,
+        body.order_id,
+        body.id,
+        getQueryParam(queryParams, "action_id"),
+        getQueryParam(queryParams, "order_id"),
+        getQueryParam(queryParams, "id"),
+      ],
+      "Admitad externalTransactionId (action_id / order_id)"
+    );
 
     const clickId = this.extractClickId(body, queryParams);
 
-    // Real Admitad macros: [[[order_sum]]], [[[payment_sum]]]
-    const orderAmountRaw =
-      body.order_sum ??
-      body.order_amount ??
-      body.payment ??
-      getQueryParam(queryParams, "order_sum") ??
-      getQueryParam(queryParams, "order_amount") ??
-      "0";
+    const orderAmount = parseMonetaryAmountField(
+      [
+        body.order_sum,
+        body.order_amount,
+        body.payment,
+        getQueryParam(queryParams, "order_sum"),
+        getQueryParam(queryParams, "order_amount"),
+      ],
+      "order_sum"
+    );
 
-    const commissionAmountRaw =
-      body.payment_sum ??
-      body.commission ??
-      getQueryParam(queryParams, "payment_sum") ??
-      getQueryParam(queryParams, "commission") ??
-      "0";
+    const commissionAmount = parseMonetaryAmountField(
+      [
+        body.payment_sum,
+        body.commission,
+        getQueryParam(queryParams, "payment_sum"),
+        getQueryParam(queryParams, "commission"),
+      ],
+      "payment_sum"
+    );
 
-    const rawStatus =
-      (body.status as string) ||
-      (body.action_status as string) ||
-      getQueryParam(queryParams, "status");
+    const status = parseAndMapRequiredStatus(
+      [
+        body.status,
+        body.action_status,
+        getQueryParam(queryParams, "status"),
+        getQueryParam(queryParams, "action_status"),
+      ],
+      ADMITAD_STATUS_MAP,
+      "Admitad"
+    );
 
-    const status = this.mapStatus(rawStatus);
+    const currency = parseOptionalCurrencyField([
+      body.currency,
+      getQueryParam(queryParams, "currency"),
+    ]);
+
+    const rawOrderId =
+      typeof body.order_id === "string"
+        ? body.order_id
+        : getQueryParam(queryParams, "order_id");
 
     return {
       provider: "ADMITAD",
-      externalTransactionId: String(externalTransactionId).trim(),
+      externalTransactionId,
       clickId,
-      orderAmount: String(orderAmountRaw),
-      commissionAmount: String(commissionAmountRaw),
-      currency: (body.currency as string) || getQueryParam(queryParams, "currency") || "INR",
+      orderAmount,
+      commissionAmount,
+      currency,
       status,
       convertedAt: new Date(),
       rawPayload:
@@ -192,11 +199,7 @@ export class AdmitadAdapter implements AffiliateNetworkAdapter {
           : queryParams instanceof URLSearchParams
           ? Object.fromEntries(queryParams.entries())
           : (queryParams as Record<string, unknown>) || {},
-      notes: (body.order_id as string)
-        ? `Order ID: ${body.order_id}`
-        : getQueryParam(queryParams, "order_id")
-        ? `Order ID: ${getQueryParam(queryParams, "order_id")}`
-        : undefined,
+      notes: rawOrderId ? `Order ID: ${rawOrderId}` : undefined,
     };
   }
 }

@@ -35,6 +35,7 @@ Before the final response, run one reporting pass. If candidates remain, from th
   1. Run `ALTER TABLE "public"."<NewTable>" ENABLE ROW LEVEL SECURITY;`
   2. Revoke `anon` and `authenticated` table privileges (guarded by `pg_roles` check for local/CI Postgres portability)
   3. Attach the deny-all `RESTRICTIVE` policy `TO anon, authenticated USING (false) WITH CHECK (false)` unless PostgREST access is explicitly intended and audited.
+- **Post-Migration Catalog Check (`supabase_admin` Default ACL Control):** Because `supabase_admin` retains default `anon`/`authenticated` schema privileges in `pg_default_acl` for any objects created under `supabase_admin` (Dashboard/extension DDL), run a read-only `pg_class` + `information_schema.table_privileges` check after every schema change to confirm `100%` of `public` tables have `relrowsecurity = true` and `0` `anon`/`authenticated`/`PUBLIC` grants.
 
 ## Accepted Platform Limitations (Audit Policy)
 

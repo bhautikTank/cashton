@@ -9,8 +9,28 @@ import {
   extractClickIdFromText,
   normalizeHeaders,
   getQueryParam,
+  parseWebhookBodyRecord,
+  extractRequiredExternalTransactionId,
+  parseMonetaryAmountField,
+  parseAndMapRequiredStatus,
+  parseOptionalCurrencyField,
+  parseOptionalDateField,
 } from "./types";
 import { AffiliateProvider, ConversionStatus } from "@/src/generated/prisma/client";
+
+export const GENERIC_STATUS_MAP: Record<string, ConversionStatus> = {
+  pending: "PENDING",
+  confirmed: "CONFIRMED",
+  paid: "CONFIRMED",
+  completed: "CONFIRMED",
+  success: "CONFIRMED",
+  approved: "APPROVED",
+  cancelled: "REJECTED",
+  rejected: "REJECTED",
+  declined: "REJECTED",
+  reversed: "REVERSED",
+  refunded: "REVERSED",
+} as const;
 
 function safeEqual(a: string, b: string): boolean {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -95,91 +115,84 @@ export class GenericAdapter implements AffiliateNetworkAdapter {
   mapStatus(rawStatus?: string): ConversionStatus {
     if (!rawStatus) return "PENDING";
     const s = rawStatus.toLowerCase().trim();
-
-    if (s === "confirmed" || s === "paid" || s === "completed" || s === "success") {
-      return "CONFIRMED";
-    }
-
-    if (s === "approved") {
-      return "APPROVED";
-    }
-
-    if (s === "cancelled" || s === "rejected" || s === "declined") {
-      return "REJECTED";
-    }
-
-    if (s === "reversed" || s === "refunded") {
-      return "REVERSED";
-    }
-
-    return "PENDING";
+    return GENERIC_STATUS_MAP[s] || "PENDING";
   }
 
   parsePayload(
     rawBody: string | Record<string, unknown>,
     queryParams?: Record<string, string> | URLSearchParams
   ): NormalizedConversionPayload {
-    let body: Record<string, unknown> = {};
-    if (typeof rawBody === "string") {
-      try {
-        body = JSON.parse(rawBody);
-      } catch {
-        body = {};
-      }
-    } else if (typeof rawBody === "object" && rawBody !== null) {
-      body = rawBody;
-    }
+    const body = parseWebhookBodyRecord(rawBody, { allowFormEncoded: false });
 
-    const externalTransactionId =
-      (body.externalTransactionId as string) ||
-      (body.transactionId as string) ||
-      (body.orderId as string) ||
-      (body.id as string) ||
-      getQueryParam(queryParams, "externalTransactionId") ||
-      getQueryParam(queryParams, "transactionId") ||
-      getQueryParam(queryParams, "orderId");
-
-    if (!externalTransactionId) {
-      throw new Error("Missing externalTransactionId");
-    }
+    const externalTransactionId = extractRequiredExternalTransactionId(
+      [
+        body.externalTransactionId,
+        body.transactionId,
+        body.orderId,
+        body.id,
+        getQueryParam(queryParams, "externalTransactionId"),
+        getQueryParam(queryParams, "transactionId"),
+        getQueryParam(queryParams, "orderId"),
+        getQueryParam(queryParams, "id"),
+      ],
+      "externalTransactionId"
+    );
 
     const clickId = this.extractClickId(body, queryParams);
 
-    const orderAmountRaw =
-      body.orderAmount ??
-      body.amount ??
-      getQueryParam(queryParams, "orderAmount") ??
-      getQueryParam(queryParams, "amount") ??
-      "0";
+    const orderAmount = parseMonetaryAmountField(
+      [
+        body.orderAmount,
+        body.amount,
+        getQueryParam(queryParams, "orderAmount"),
+        getQueryParam(queryParams, "amount"),
+      ],
+      "orderAmount"
+    );
 
-    const commissionAmountRaw =
-      body.commissionAmount ??
-      body.commission ??
-      getQueryParam(queryParams, "commissionAmount") ??
-      getQueryParam(queryParams, "commission") ??
-      "0";
+    const commissionAmount = parseMonetaryAmountField(
+      [
+        body.commissionAmount,
+        body.commission,
+        getQueryParam(queryParams, "commissionAmount"),
+        getQueryParam(queryParams, "commission"),
+      ],
+      "commissionAmount"
+    );
 
-    const rawStatus = (body.status as string) || getQueryParam(queryParams, "status");
-    const status = this.mapStatus(rawStatus);
+    const status = parseAndMapRequiredStatus(
+      [body.status, getQueryParam(queryParams, "status")],
+      GENERIC_STATUS_MAP,
+      "Generic"
+    );
 
-    const convertedAtRaw =
-      (body.convertedAt as string) ||
-      (body.createdAt as string) ||
-      getQueryParam(queryParams, "convertedAt");
+    const convertedAt = parseOptionalDateField([
+      body.convertedAt,
+      body.createdAt,
+      getQueryParam(queryParams, "convertedAt"),
+    ]);
 
-    const convertedAt = convertedAtRaw ? new Date(convertedAtRaw) : new Date();
+    const currency = parseOptionalCurrencyField([
+      body.currency,
+      getQueryParam(queryParams, "currency"),
+    ]);
 
     return {
       provider: "GENERIC",
-      externalTransactionId: String(externalTransactionId).trim(),
+      externalTransactionId,
       clickId,
-      orderAmount: String(orderAmountRaw),
-      commissionAmount: String(commissionAmountRaw),
-      currency: (body.currency as string) || getQueryParam(queryParams, "currency") || "INR",
+      orderAmount,
+      commissionAmount,
+      currency,
       status,
-      convertedAt: isNaN(convertedAt.getTime()) ? new Date() : convertedAt,
-      rawPayload: body,
-      notes: (body.notes as string) || undefined,
+      convertedAt,
+      rawPayload:
+        Object.keys(body).length > 0
+          ? body
+          : queryParams instanceof URLSearchParams
+          ? Object.fromEntries(queryParams.entries())
+          : (queryParams as Record<string, unknown>) || {},
+      notes: typeof body.notes === "string" ? body.notes.slice(0, 500) : undefined,
     };
   }
 }

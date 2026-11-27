@@ -14,18 +14,9 @@ import type {
   AdminConversionsSummaryQueryInput,
   ReconcileConversionInput,
 } from "@/src/lib/validations/conversion.schema";
+import { ConversionServiceError } from "./errors";
 
-export class ConversionServiceError extends Error {
-  code: string;
-  statusCode: number;
-
-  constructor(message: string, code: string, statusCode: number = 400) {
-    super(message);
-    this.name = "ConversionServiceError";
-    this.code = code;
-    this.statusCode = statusCode;
-  }
-}
+export { ConversionServiceError };
 
 /**
  * Explicit state transition matrix for ConversionStatus.
@@ -65,12 +56,27 @@ export interface IngestConversionResult {
 export async function ingestNormalizedConversion(
   payload: NormalizedConversionPayload
 ): Promise<IngestConversionResult> {
-  const orderAmount = new Prisma.Decimal(payload.orderAmount || 0);
-  const commissionAmount = new Prisma.Decimal(payload.commissionAmount || 0);
-
-  if (orderAmount.lessThan(0) || commissionAmount.lessThan(0)) {
+  let orderAmount: Prisma.Decimal;
+  let commissionAmount: Prisma.Decimal;
+  try {
+    orderAmount = new Prisma.Decimal(payload.orderAmount || 0);
+    commissionAmount = new Prisma.Decimal(payload.commissionAmount || 0);
+  } catch {
     throw new ConversionServiceError(
-      "Conversion order amount and commission must not be negative",
+      "Conversion order amount and commission must be valid finite numbers",
+      "INVALID_AMOUNTS",
+      400
+    );
+  }
+
+  if (
+    !orderAmount.isFinite() ||
+    !commissionAmount.isFinite() ||
+    orderAmount.lessThan(0) ||
+    commissionAmount.lessThan(0)
+  ) {
+    throw new ConversionServiceError(
+      "Conversion order amount and commission must be finite and non-negative",
       "INVALID_AMOUNTS",
       400
     );

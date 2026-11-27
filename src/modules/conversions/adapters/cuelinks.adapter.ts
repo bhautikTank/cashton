@@ -7,8 +7,12 @@ import type {
 import {
   extractClickIdFromText,
   getQueryParam,
-  parseFormEncoded,
   safeEqual,
+  parseWebhookBodyRecord,
+  extractRequiredExternalTransactionId,
+  parseMonetaryAmountField,
+  parseAndMapRequiredStatus,
+  parseOptionalCurrencyField,
 } from "./types";
 import { AffiliateProvider, ConversionStatus } from "@/src/generated/prisma/client";
 
@@ -129,65 +133,64 @@ export class CuelinksAdapter implements AffiliateNetworkAdapter {
     rawBody: string | Record<string, unknown>,
     queryParams?: Record<string, string> | URLSearchParams
   ): NormalizedConversionPayload {
-    let body: Record<string, unknown> = {};
+    const body = parseWebhookBodyRecord(rawBody, { allowFormEncoded: true });
 
-    if (typeof rawBody === "string") {
-      const trimmed = rawBody.trim();
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        try {
-          body = JSON.parse(trimmed);
-        } catch {
-          body = parseFormEncoded(trimmed);
-        }
-      } else if (trimmed.length > 0) {
-        body = parseFormEncoded(trimmed);
-      }
-    } else if (typeof rawBody === "object" && rawBody !== null) {
-      body = rawBody;
-    }
-
-    // Determine externalTransactionId: Cuelinks macro {transaction_id}
-    const externalTransactionId =
-      (body.transaction_id as string) ||
-      (body.id as string) ||
-      getQueryParam(queryParams, "transaction_id") ||
-      getQueryParam(queryParams, "id");
-
-    if (!externalTransactionId) {
-      throw new Error("Missing Cuelinks externalTransactionId ({transaction_id})");
-    }
+    const externalTransactionId = extractRequiredExternalTransactionId(
+      [
+        body.transaction_id,
+        body.id,
+        getQueryParam(queryParams, "transaction_id"),
+        getQueryParam(queryParams, "id"),
+      ],
+      "Cuelinks externalTransactionId ({transaction_id})"
+    );
 
     const clickId = this.extractClickId(body, queryParams);
 
-    // Amounts from real Cuelinks macros: {sale_amount}, {user_commission}
-    const orderAmountRaw =
-      body.sale_amount ??
-      body.amount ??
-      getQueryParam(queryParams, "sale_amount") ??
-      getQueryParam(queryParams, "amount") ??
-      "0";
+    const orderAmount = parseMonetaryAmountField(
+      [
+        body.sale_amount,
+        body.amount,
+        getQueryParam(queryParams, "sale_amount"),
+        getQueryParam(queryParams, "amount"),
+      ],
+      "sale_amount"
+    );
 
-    const commissionAmountRaw =
-      body.user_commission ??
-      body.commission ??
-      body.admin_commission ??
-      getQueryParam(queryParams, "user_commission") ??
-      getQueryParam(queryParams, "commission") ??
-      "0";
+    const commissionAmount = parseMonetaryAmountField(
+      [
+        body.user_commission,
+        body.commission,
+        body.admin_commission,
+        getQueryParam(queryParams, "user_commission"),
+        getQueryParam(queryParams, "commission"),
+      ],
+      "user_commission"
+    );
 
-    const rawStatus =
-      (body.status as string) ||
-      getQueryParam(queryParams, "status");
+    const status = parseAndMapRequiredStatus(
+      [body.status, getQueryParam(queryParams, "status")],
+      CUELINKS_STATUS_MAP,
+      "Cuelinks"
+    );
 
-    const status = this.mapStatus(rawStatus);
+    const currency = parseOptionalCurrencyField([
+      body.currency,
+      getQueryParam(queryParams, "currency"),
+    ]);
+
+    const txRefId =
+      typeof body.transaction_reference_id === "string"
+        ? body.transaction_reference_id
+        : getQueryParam(queryParams, "transaction_reference_id");
 
     return {
       provider: "CUELINKS",
-      externalTransactionId: String(externalTransactionId).trim(),
+      externalTransactionId,
       clickId,
-      orderAmount: String(orderAmountRaw),
-      commissionAmount: String(commissionAmountRaw),
-      currency: (body.currency as string) || getQueryParam(queryParams, "currency") || "INR",
+      orderAmount,
+      commissionAmount,
+      currency,
       status,
       convertedAt: new Date(),
       rawPayload:
@@ -196,11 +199,7 @@ export class CuelinksAdapter implements AffiliateNetworkAdapter {
           : queryParams instanceof URLSearchParams
           ? Object.fromEntries(queryParams.entries())
           : (queryParams as Record<string, unknown>) || {},
-      notes: (body.transaction_reference_id as string)
-        ? `Merchant Order Ref: ${body.transaction_reference_id}`
-        : getQueryParam(queryParams, "transaction_reference_id")
-        ? `Merchant Order Ref: ${getQueryParam(queryParams, "transaction_reference_id")}`
-        : undefined,
+      notes: txRefId ? `Merchant Order Ref: ${txRefId}` : undefined,
     };
   }
 }

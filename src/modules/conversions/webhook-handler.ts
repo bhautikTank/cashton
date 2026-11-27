@@ -41,6 +41,12 @@ export async function handleWebhookRequest(
         );
       }
       rawBody = await request.text();
+      if (rawBody.length > 1024 * 1024) {
+        return NextResponse.json(
+          { success: false, message: "Payload too large (exceeds 1MB limit)" },
+          { status: 413 }
+        );
+      }
     }
 
     const result = await ingestConversion(
