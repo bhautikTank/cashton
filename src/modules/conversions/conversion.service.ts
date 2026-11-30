@@ -15,8 +15,93 @@ import type {
   ReconcileConversionInput,
 } from "@/src/lib/validations/conversion.schema";
 import { ConversionServiceError } from "./errors";
+import {
+  alertAdminDebtCreated,
+  alertAdminNeedsCampaignRule,
+  alertAdminUnmatchedConversion,
+  notifyCashbackConfirmed,
+  notifyCashbackRejected,
+  notifyCashbackReversed,
+  notifyDebtCreated,
+} from "@/src/lib/notifications/notification.service";
 
 export { ConversionServiceError };
+
+type ConversionPostCommitEvent =
+  | {
+      kind: "CASHBACK_CONFIRMED";
+      userId: string;
+      cashbackId: string;
+      amount: string;
+      merchantName?: string | null;
+      heldUntil?: Date | string | null;
+      debtOffset?: string | null;
+    }
+  | {
+      kind: "CASHBACK_REJECTED";
+      userId: string;
+      cashbackId: string;
+      amount: string;
+      reason?: string | null;
+    }
+  | {
+      kind: "CASHBACK_REVERSED";
+      userId: string;
+      cashbackId: string;
+      amount: string;
+      reason?: string | null;
+      debtCreated?: string | null;
+      debtId?: string | null;
+    }
+  | {
+      kind: "ADMIN_ALERT_UNMATCHED_CONVERSION";
+      conversionId: string;
+      provider: string;
+      externalTransactionId: string;
+      orderAmount: string;
+      commissionAmount: string;
+      notes?: string | null;
+    }
+  | {
+      kind: "ADMIN_ALERT_NEEDS_CAMPAIGN_RULE";
+      conversionId: string;
+      provider: string;
+      externalTransactionId: string;
+      orderAmount: string;
+      commissionAmount: string;
+      notes?: string | null;
+    };
+
+async function dispatchConversionNotifications(events: ConversionPostCommitEvent[]) {
+  for (const event of events) {
+    if (event.kind === "CASHBACK_CONFIRMED") {
+      await notifyCashbackConfirmed(event);
+    } else if (event.kind === "CASHBACK_REJECTED") {
+      await notifyCashbackRejected(event);
+    } else if (event.kind === "CASHBACK_REVERSED") {
+      await notifyCashbackReversed(event);
+      if (event.debtId && event.debtCreated && Number(event.debtCreated) > 0) {
+        await notifyDebtCreated({
+          userId: event.userId,
+          debtId: event.debtId,
+          amount: event.debtCreated,
+          reason: event.reason,
+        });
+        await alertAdminDebtCreated({
+          debtId: event.debtId,
+          userId: event.userId,
+          amount: event.debtCreated,
+          originatingCashbackId: event.cashbackId,
+          reason: event.reason,
+        });
+      }
+    } else if (event.kind === "ADMIN_ALERT_UNMATCHED_CONVERSION") {
+      await alertAdminUnmatchedConversion(event);
+    } else if (event.kind === "ADMIN_ALERT_NEEDS_CAMPAIGN_RULE") {
+      await alertAdminNeedsCampaignRule(event);
+    }
+  }
+}
 
 /**
  * Explicit state transition matrix for ConversionStatus.
@@ -82,7 +167,9 @@ export async function ingestNormalizedConversion(
     );
   }
 
-  return prisma.$transaction(async (tx) => {
+  const txOutcome = await prisma.$transaction(async (tx) => {
+    const events: ConversionPostCommitEvent[] = [];
+
     // 1. Resolve Click Attribution
     let matchedClick: (Prisma.AffiliateClickGetPayload<{
       include: { user: true; deal: true; merchant: true };
@@ -117,6 +204,7 @@ export async function ingestNormalizedConversion(
       },
       include: {
         cashback: true,
+        merchant: { select: { name: true } },
       },
     });
 
@@ -124,14 +212,17 @@ export async function ingestNormalizedConversion(
       // Idempotent duplicate check
       if (existing.status === payload.status) {
         return {
-          conversionId: existing.id,
-          provider: existing.provider,
-          externalTransactionId: existing.externalTransactionId,
-          status: existing.status,
-          cashbackId: existing.cashbackId,
-          cashbackAmount: existing.cashbackAmount.toFixed(2),
-          isDuplicate: true,
-          isUnmatched: existing.status === "UNMATCHED",
+          events,
+          result: {
+            conversionId: existing.id,
+            provider: existing.provider,
+            externalTransactionId: existing.externalTransactionId,
+            status: existing.status,
+            cashbackId: existing.cashbackId,
+            cashbackAmount: existing.cashbackAmount.toFixed(2),
+            isDuplicate: true,
+            isUnmatched: existing.status === "UNMATCHED",
+          },
         };
       }
 
@@ -155,30 +246,58 @@ export async function ingestNormalizedConversion(
             await updateCashbackStatus(cb.id, "APPROVED", undefined, { tx });
           }
           if (cb.status !== "CONFIRMED" && cb.status !== "REVERSED") {
-            await updateCashbackStatus(cb.id, "CONFIRMED", undefined, {
+            const creditRes = await updateCashbackStatus(cb.id, "CONFIRMED", undefined, {
               provider: payload.provider,
               tx,
             });
+            const creditMeta = creditRes as { isDuplicate?: boolean; debtOffset?: string } | null;
+            if (!creditMeta?.isDuplicate) {
+              const updatedCb = await tx.cashback.findUnique({
+                where: { id: cb.id },
+                select: { heldUntil: true },
+              });
+              events.push({
+                kind: "CASHBACK_CONFIRMED",
+                userId: cb.userId,
+                cashbackId: cb.id,
+                amount: cb.amount.toFixed(2),
+                merchantName: existing.merchant?.name ?? null,
+                heldUntil: updatedCb?.heldUntil ?? null,
+                debtOffset: creditMeta?.debtOffset ?? null,
+              });
+            }
           }
         } else if (payload.status === "REJECTED" && (cb.status === "PENDING" || cb.status === "APPROVED")) {
-          await updateCashbackStatus(
-            cb.id,
-            "REJECTED",
-            payload.notes || "Rejected by affiliate network postback",
-            { tx }
-          );
+          const rejectReason = payload.notes || "Rejected by affiliate network postback";
+          await updateCashbackStatus(cb.id, "REJECTED", rejectReason, { tx });
+          events.push({
+            kind: "CASHBACK_REJECTED",
+            userId: cb.userId,
+            cashbackId: cb.id,
+            amount: cb.amount.toFixed(2),
+            reason: rejectReason,
+          });
         } else if (payload.status === "REVERSED" && cb.status === "CONFIRMED") {
           const eventKey = `reversal:${payload.provider}:${payload.externalTransactionId}`;
-          await updateCashbackStatus(
-            cb.id,
-            "REVERSED",
-            payload.notes || "Reversed / returned by affiliate network postback",
-            {
-              provider: payload.provider,
-              eventKey,
-              tx,
-            }
-          );
+          const reverseReason = payload.notes || "Reversed / returned by affiliate network postback";
+          await updateCashbackStatus(cb.id, "REVERSED", reverseReason, {
+            provider: payload.provider,
+            eventKey,
+            tx,
+          });
+          const createdDebt = await tx.cashbackDebt.findUnique({
+            where: { idempotencyKey: `debt:${eventKey}` },
+            select: { id: true, amount: true },
+          });
+          events.push({
+            kind: "CASHBACK_REVERSED",
+            userId: cb.userId,
+            cashbackId: cb.id,
+            amount: cb.amount.minus(cb.reversedAmount).toFixed(2),
+            reason: reverseReason,
+            debtId: createdDebt?.id ?? null,
+            debtCreated: createdDebt ? createdDebt.amount.toFixed(2) : null,
+          });
         }
       }
 
@@ -195,15 +314,40 @@ export async function ingestNormalizedConversion(
         },
       });
 
+      if (updated.status === "UNMATCHED") {
+        events.push({
+          kind: "ADMIN_ALERT_UNMATCHED_CONVERSION",
+          conversionId: updated.id,
+          provider: updated.provider,
+          externalTransactionId: updated.externalTransactionId,
+          orderAmount: updated.orderAmount.toFixed(2),
+          commissionAmount: updated.commissionAmount.toFixed(2),
+          notes: updated.reconciliationNotes,
+        });
+      } else if (updated.status === "NEEDS_CAMPAIGN_RULE") {
+        events.push({
+          kind: "ADMIN_ALERT_NEEDS_CAMPAIGN_RULE",
+          conversionId: updated.id,
+          provider: updated.provider,
+          externalTransactionId: updated.externalTransactionId,
+          orderAmount: updated.orderAmount.toFixed(2),
+          commissionAmount: updated.commissionAmount.toFixed(2),
+          notes: updated.reconciliationNotes,
+        });
+      }
+
       return {
-        conversionId: updated.id,
-        provider: updated.provider,
-        externalTransactionId: updated.externalTransactionId,
-        status: updated.status,
-        cashbackId: updated.cashbackId,
-        cashbackAmount: updated.cashbackAmount.toFixed(2),
-        isDuplicate: true,
-        isUnmatched: updated.status === "UNMATCHED",
+        events,
+        result: {
+          conversionId: updated.id,
+          provider: updated.provider,
+          externalTransactionId: updated.externalTransactionId,
+          status: updated.status,
+          cashbackId: updated.cashbackId,
+          cashbackAmount: updated.cashbackAmount.toFixed(2),
+          isDuplicate: true,
+          isUnmatched: updated.status === "UNMATCHED",
+        },
       };
     }
 
@@ -264,12 +408,36 @@ export async function ingestNormalizedConversion(
         await updateCashbackStatus(newCashback.id, "APPROVED", undefined, { tx });
       } else if (effectiveStatus === "CONFIRMED") {
         await updateCashbackStatus(newCashback.id, "APPROVED", undefined, { tx });
-        await updateCashbackStatus(newCashback.id, "CONFIRMED", undefined, {
+        const creditRes = await updateCashbackStatus(newCashback.id, "CONFIRMED", undefined, {
           provider: payload.provider,
           tx,
         });
+        const creditMeta = creditRes as { isDuplicate?: boolean; debtOffset?: string } | null;
+        if (!creditMeta?.isDuplicate) {
+          const updatedCb = await tx.cashback.findUnique({
+            where: { id: newCashback.id },
+            select: { heldUntil: true },
+          });
+          events.push({
+            kind: "CASHBACK_CONFIRMED",
+            userId: matchedUserId,
+            cashbackId: newCashback.id,
+            amount: calculatedCashback.toFixed(2),
+            merchantName: matchedClick?.merchant?.name ?? null,
+            heldUntil: updatedCb?.heldUntil ?? null,
+            debtOffset: creditMeta?.debtOffset ?? null,
+          });
+        }
       } else if (effectiveStatus === "REJECTED") {
-        await updateCashbackStatus(newCashback.id, "REJECTED", payload.notes || "Rejected at ingestion", { tx });
+        const rejectReason = payload.notes || "Rejected at ingestion";
+        await updateCashbackStatus(newCashback.id, "REJECTED", rejectReason, { tx });
+        events.push({
+          kind: "CASHBACK_REJECTED",
+          userId: matchedUserId,
+          cashbackId: newCashback.id,
+          amount: calculatedCashback.toFixed(2),
+          reason: rejectReason,
+        });
       }
     }
 
@@ -305,17 +473,46 @@ export async function ingestNormalizedConversion(
       },
     });
 
+    if (effectiveStatus === "UNMATCHED") {
+      events.push({
+        kind: "ADMIN_ALERT_UNMATCHED_CONVERSION",
+        conversionId: conversion.id,
+        provider: conversion.provider,
+        externalTransactionId: conversion.externalTransactionId,
+        orderAmount: conversion.orderAmount.toFixed(2),
+        commissionAmount: conversion.commissionAmount.toFixed(2),
+        notes: conversion.reconciliationNotes,
+      });
+    } else if (effectiveStatus === "NEEDS_CAMPAIGN_RULE") {
+      events.push({
+        kind: "ADMIN_ALERT_NEEDS_CAMPAIGN_RULE",
+        conversionId: conversion.id,
+        provider: conversion.provider,
+        externalTransactionId: conversion.externalTransactionId,
+        orderAmount: conversion.orderAmount.toFixed(2),
+        commissionAmount: conversion.commissionAmount.toFixed(2),
+        notes: conversion.reconciliationNotes,
+      });
+    }
+
     return {
-      conversionId: conversion.id,
-      provider: conversion.provider,
-      externalTransactionId: conversion.externalTransactionId,
-      status: conversion.status,
-      cashbackId: conversion.cashbackId,
-      cashbackAmount: conversion.cashbackAmount.toFixed(2),
-      isDuplicate: false,
-      isUnmatched: effectiveStatus === "UNMATCHED",
+      events,
+      result: {
+        conversionId: conversion.id,
+        provider: conversion.provider,
+        externalTransactionId: conversion.externalTransactionId,
+        status: conversion.status,
+        cashbackId: conversion.cashbackId,
+        cashbackAmount: conversion.cashbackAmount.toFixed(2),
+        isDuplicate: false,
+        isUnmatched: effectiveStatus === "UNMATCHED",
+      },
     };
   }, INTERACTIVE_TX_OPTIONS);
+
+  await dispatchConversionNotifications(txOutcome.events);
+
+  return txOutcome.result;
 }
 
 /**
@@ -636,7 +833,8 @@ export async function getAdminConversionsSummary(query: AdminConversionsSummaryQ
  * Links conversion to a valid click or user, recalculates cashback, and synchronizes the ledger.
  */
 export async function reconcileConversion(id: string, input: ReconcileConversionInput) {
-  return prisma.$transaction(async (tx) => {
+  const txOutcome = await prisma.$transaction(async (tx) => {
+    const events: ConversionPostCommitEvent[] = [];
     const conversion = await tx.conversion.findUnique({
       where: { id },
       include: {
@@ -724,10 +922,25 @@ export async function reconcileConversion(id: string, input: ReconcileConversion
         await updateCashbackStatus(cb.id, "APPROVED", undefined, { tx });
       } else if (targetStatus === "CONFIRMED") {
         await updateCashbackStatus(cb.id, "APPROVED", undefined, { tx });
-        await updateCashbackStatus(cb.id, "CONFIRMED", undefined, {
+        const creditRes = await updateCashbackStatus(cb.id, "CONFIRMED", undefined, {
           provider: conversion.provider,
           tx,
         });
+        const creditMeta = creditRes as { isDuplicate?: boolean; debtOffset?: string } | null;
+        if (!creditMeta?.isDuplicate) {
+          const updatedCb = await tx.cashback.findUnique({
+            where: { id: cb.id },
+            select: { heldUntil: true },
+          });
+          events.push({
+            kind: "CASHBACK_CONFIRMED",
+            userId: newUserId,
+            cashbackId: cb.id,
+            amount: newCashbackAmount.toFixed(2),
+            heldUntil: updatedCb?.heldUntil ?? null,
+            debtOffset: creditMeta?.debtOffset ?? null,
+          });
+        }
       }
     }
 
@@ -759,11 +972,30 @@ export async function reconcileConversion(id: string, input: ReconcileConversion
       },
     });
 
+    if (updated.status === "NEEDS_CAMPAIGN_RULE") {
+      events.push({
+        kind: "ADMIN_ALERT_NEEDS_CAMPAIGN_RULE",
+        conversionId: updated.id,
+        provider: updated.provider,
+        externalTransactionId: updated.externalTransactionId,
+        orderAmount: updated.orderAmount.toFixed(2),
+        commissionAmount: updated.commissionAmount.toFixed(2),
+        notes: updated.reconciliationNotes,
+      });
+    }
+
     return {
-      ...updated,
-      orderAmount: updated.orderAmount.toFixed(2),
-      commissionAmount: updated.commissionAmount.toFixed(2),
-      cashbackAmount: updated.cashbackAmount.toFixed(2),
+      events,
+      result: {
+        ...updated,
+        orderAmount: updated.orderAmount.toFixed(2),
+        commissionAmount: updated.commissionAmount.toFixed(2),
+        cashbackAmount: updated.cashbackAmount.toFixed(2),
+      },
     };
   }, INTERACTIVE_TX_OPTIONS);
+
+  await dispatchConversionNotifications(txOutcome.events);
+
+  return txOutcome.result;
 }

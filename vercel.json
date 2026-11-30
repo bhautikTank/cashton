@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/cron/hold-release",
+      "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/cron/flipkart-reports",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}

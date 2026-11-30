@@ -1,6 +1,7 @@
 import { prisma, INTERACTIVE_TX_OPTIONS } from "@/src/lib/prisma";
 import { Prisma, CashbackDebtStatus } from "@/src/generated/prisma/client";
 import type { ListDebtsQueryInput, ResolveDebtInput } from "@/src/lib/validations/debt.schema";
+import { notifyDebtResolved } from "@/src/lib/notifications/notification.service";
 
 export interface DebtSummary {
   id: string;
@@ -163,7 +164,7 @@ export async function resolveDebt(
   adminId: string,
   input: ResolveDebtInput
 ) {
-  return prisma.$transaction(async (tx) => {
+  const txOutcome = await prisma.$transaction(async (tx) => {
     const initialDebt = await tx.cashbackDebt.findUnique({
       where: { id: debtId },
       select: { walletId: true },
@@ -231,12 +232,16 @@ export async function resolveDebt(
       });
 
       return {
-        id: updatedDebt.id,
-        status: updatedDebt.status,
-        remainingAmount: updatedDebt.remainingAmount.toFixed(2),
-        writtenOffAmount: writeOffAmount.toFixed(2),
-        resolvedByAdminId: adminId,
-        resolvedAt: updatedDebt.resolvedAt,
+        userId: debt.userId,
+        resolvedAmount: writeOffAmount.toFixed(2),
+        response: {
+          id: updatedDebt.id,
+          status: updatedDebt.status,
+          remainingAmount: updatedDebt.remainingAmount.toFixed(2),
+          writtenOffAmount: writeOffAmount.toFixed(2),
+          resolvedByAdminId: adminId,
+          resolvedAt: updatedDebt.resolvedAt,
+        },
       };
     } else if (input.action === "UNFREEZE") {
       if (debt.status !== "DISPUTED" && debt.status !== "UNDER_REVIEW") {
@@ -256,11 +261,15 @@ export async function resolveDebt(
       });
 
       return {
-        id: updatedDebt.id,
-        status: updatedDebt.status,
-        remainingAmount: updatedDebt.remainingAmount.toFixed(2),
-        resolvedByAdminId: adminId,
-        resolvedAt: updatedDebt.resolvedAt,
+        userId: debt.userId,
+        resolvedAmount: null,
+        response: {
+          id: updatedDebt.id,
+          status: updatedDebt.status,
+          remainingAmount: updatedDebt.remainingAmount.toFixed(2),
+          resolvedByAdminId: adminId,
+          resolvedAt: updatedDebt.resolvedAt,
+        },
       };
     } else if (input.action === "RECOVER_MANUAL") {
       if (debt.status === "WRITTEN_OFF" || debt.status === "RECOVERED") {
@@ -306,17 +315,35 @@ export async function resolveDebt(
       });
 
       return {
-        id: updatedDebt.id,
-        status: updatedDebt.status,
-        remainingAmount: updatedDebt.remainingAmount.toFixed(2),
-        recoveredAmount: recoverAmount.toFixed(2),
-        resolvedByAdminId: adminId,
-        resolvedAt: updatedDebt.resolvedAt,
+        userId: debt.userId,
+        resolvedAmount: recoverAmount.toFixed(2),
+        response: {
+          id: updatedDebt.id,
+          status: updatedDebt.status,
+          remainingAmount: updatedDebt.remainingAmount.toFixed(2),
+          recoveredAmount: recoverAmount.toFixed(2),
+          resolvedByAdminId: adminId,
+          resolvedAt: updatedDebt.resolvedAt,
+        },
       };
     }
 
     throw new Error(`Unsupported debt resolution action: ${input.action}`);
   }, INTERACTIVE_TX_OPTIONS);
+
+  if (
+    txOutcome.resolvedAmount &&
+    (txOutcome.response.status === "WRITTEN_OFF" || txOutcome.response.status === "RECOVERED")
+  ) {
+    await notifyDebtResolved({
+      userId: txOutcome.userId,
+      debtId: txOutcome.response.id,
+      amount: txOutcome.resolvedAmount,
+      status: txOutcome.response.status,
+    });
+  }
+
+  return txOutcome.response;
 }
 
 /**

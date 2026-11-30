@@ -109,6 +109,30 @@ enum ConversionStatus {
   NEEDS_CAMPAIGN_RULE
 }
 
+enum NotificationType {
+  WELCOME
+  CASHBACK_CONFIRMED
+  CASHBACK_REJECTED
+  CASHBACK_REVERSED
+  DEBT_CREATED
+  DEBT_RESOLVED
+  WITHDRAWAL_REQUESTED
+  WITHDRAWAL_APPROVED
+  WITHDRAWAL_REJECTED
+  WITHDRAWAL_COMPLETED
+  WITHDRAWAL_FAILED
+  ADMIN_ALERT_LARGE_WITHDRAWAL
+  ADMIN_ALERT_DEBT_CREATED
+  ADMIN_ALERT_UNMATCHED_CONVERSION
+  ADMIN_ALERT_NEEDS_CAMPAIGN_RULE
+  ADMIN_ALERT_TEST
+}
+
+enum NotificationStatus {
+  SENT
+  FAILED
+}
+
 model User {
   id           String   @id @default(uuid())
   authUserId   String   @unique
@@ -121,15 +145,16 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  payoutDetails   PayoutDetails?
-  cashbacks       Cashback[]
-  wallet          Wallet?
-  affiliateClicks AffiliateClick[]
-  conversions     Conversion[]
-  debts           CashbackDebt[]   @relation("UserDebts")
-  resolvedDebts   CashbackDebt[]   @relation("AdminDebtResolutions")
-  payouts         Payout[]
-  processedPayouts Payout[]        @relation("AdminPayoutProcessing")
+  payoutDetails    PayoutDetails?
+  cashbacks        Cashback[]
+  wallet           Wallet?
+  affiliateClicks  AffiliateClick[]
+  conversions      Conversion[]
+  debts            CashbackDebt[]    @relation("UserDebts")
+  resolvedDebts    CashbackDebt[]    @relation("AdminDebtResolutions")
+  payouts          Payout[]
+  processedPayouts Payout[]          @relation("AdminPayoutProcessing")
+  notifications    NotificationLog[]
 }
 
 model Merchant {
@@ -469,4 +494,24 @@ model Payout {
   @@index([status])
   @@index([createdAt])
   @@index([processedByAdminId])
+}
+
+model NotificationLog {
+  id                String             @id @default(uuid())
+  userId            String?
+  user              User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+  type              NotificationType
+  referenceId       String
+  recipient         String
+  subject           String
+  status            NotificationStatus
+  providerMessageId String?
+  errorMessage      String?
+  sentAt            DateTime           @default(now())
+  createdAt         DateTime           @default(now())
+
+  @@index([userId, type, referenceId, status])
+  @@index([referenceId])
+  @@index([type, sentAt])
+  @@index([status])
 }

@@ -19,6 +19,15 @@ import {
 } from "@/src/lib/validations/payout.schema";
 import { debitWallet } from "@/src/modules/wallet/wallet.service";
 import { manualPayoutProvider } from "./providers/manual.provider";
+import {
+  alertAdminLargeWithdrawal,
+  getAdminLargeWithdrawalThreshold,
+  notifyWithdrawalApproved,
+  notifyWithdrawalCompleted,
+  notifyWithdrawalFailed,
+  notifyWithdrawalRejected,
+  notifyWithdrawalRequested,
+} from "@/src/lib/notifications/notification.service";
 
 export class PayoutServiceError extends Error {
   code: string;
@@ -324,7 +333,7 @@ export async function createWithdrawalRequest(params: {
 
   // 2. Atomic Debit & Payout Creation in Transaction (re-reads PayoutDetails under lock to eliminate TOCTOU)
   try {
-    return await prisma.$transaction(async (tx) => {
+    const txResult = await prisma.$transaction(async (tx) => {
       // Acquire exclusive row lock on wallet
       const wallet = await tx.wallet.findUnique({
         where: { userId: params.userId },
@@ -447,6 +456,30 @@ export async function createWithdrawalRequest(params: {
         isDuplicate: false,
       };
     }, INTERACTIVE_TX_OPTIONS);
+
+    if (!txResult.isDuplicate) {
+      const amountStr = txResult.payout.amount.toFixed(2);
+      await notifyWithdrawalRequested({
+        userId: txResult.payout.userId,
+        payoutId: txResult.payout.id,
+        amount: amountStr,
+        destinationMasked: txResult.payout.destinationMasked,
+      });
+
+      const threshold = getAdminLargeWithdrawalThreshold();
+      if (txResult.payout.amount.greaterThanOrEqualTo(threshold)) {
+        await alertAdminLargeWithdrawal({
+          payoutId: txResult.payout.id,
+          userId: txResult.payout.userId,
+          amount: amountStr,
+          payoutMethod: txResult.payout.payoutMethod,
+          destinationMasked: txResult.payout.destinationMasked,
+          threshold: threshold.toFixed(2),
+        });
+      }
+    }
+
+    return txResult;
   } catch (err: unknown) {
     // Handle concurrent race hitting unique constraint on Payout.idempotencyKey or WalletTransaction.idempotencyKey
     if (err instanceof Error) {
@@ -502,7 +535,7 @@ export async function createWithdrawalRequest(params: {
  * Admin marks payout as approved -> transitions PENDING to PROCESSING.
  */
 export async function approvePayout(payoutId: string, adminId: string) {
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
     const payout = await tx.payout.findUnique({
       where: { id: payoutId },
@@ -562,6 +595,15 @@ export async function approvePayout(payoutId: string, adminId: string) {
 
     return updated;
   }, INTERACTIVE_TX_OPTIONS);
+
+  await notifyWithdrawalApproved({
+    userId: updated.userId,
+    payoutId: updated.id,
+    amount: updated.amount.toFixed(2),
+    destinationMasked: updated.destinationMasked,
+  });
+
+  return updated;
 }
 
 /**
@@ -573,7 +615,7 @@ export async function completePayout(
   adminId: string,
   providerReference: string
 ) {
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
     const payout = await tx.payout.findUnique({
       where: { id: payoutId },
@@ -612,6 +654,15 @@ export async function completePayout(
 
     return updated;
   }, INTERACTIVE_TX_OPTIONS);
+
+  await notifyWithdrawalCompleted({
+    userId: updated.userId,
+    payoutId: updated.id,
+    amount: updated.amount.toFixed(2),
+    providerReference: updated.providerReference,
+  });
+
+  return updated;
 }
 
 /**
@@ -623,7 +674,7 @@ export async function completePayout(
  * - Serialized under Payout and Wallet row locks
  */
 export async function rejectPayout(payoutId: string, adminId: string, reason: string) {
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
     const payout = await tx.payout.findUnique({
       where: { id: payoutId },
@@ -694,6 +745,15 @@ export async function rejectPayout(payoutId: string, adminId: string, reason: st
 
     return updated;
   }, INTERACTIVE_TX_OPTIONS);
+
+  await notifyWithdrawalRejected({
+    userId: updated.userId,
+    payoutId: updated.id,
+    amount: updated.amount.toFixed(2),
+    reason: updated.failureReason,
+  });
+
+  return updated;
 }
 
 /**
@@ -710,7 +770,7 @@ export async function handlePayoutCallback(
   const upperProvider = provider.toUpperCase();
   const eventKey = `payout_callback:${payload.payoutId}:${payload.providerReferenceId}`;
 
-  return prisma.$transaction(async (tx) => {
+  const txOutcome = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payload.payoutId} FOR UPDATE`;
     const payout = await tx.payout.findUnique({
       where: { id: payload.payoutId },
@@ -742,13 +802,13 @@ export async function handlePayoutCallback(
       where: { idempotencyKey: eventKey },
     });
     if (existingEventTx) {
-      return { isDuplicate: true, status: payout.status };
+      return { isDuplicate: true, status: payout.status, notification: null };
     }
 
     if (payload.status === "SUCCESS") {
       if (payout.status === "PAID") {
         if (payout.providerReference === payload.providerReferenceId) {
-          return { isDuplicate: true, status: payout.status };
+          return { isDuplicate: true, status: payout.status, notification: null };
         }
         throw new PayoutServiceError(
           "Payout already marked PAID with a different provider reference",
@@ -766,12 +826,22 @@ export async function handlePayoutCallback(
           processedAt: new Date(),
         },
       });
-      return { isDuplicate: false, status: updated.status };
+      return {
+        isDuplicate: false,
+        status: updated.status,
+        notification: {
+          type: "PAID" as const,
+          userId: updated.userId,
+          payoutId: updated.id,
+          amount: updated.amount.toFixed(2),
+          providerReference: updated.providerReference,
+        },
+      };
     }
 
     if (payload.status === "FAILED" || payload.status === "REVERSED") {
       if (payout.status === "FAILED" || payout.status === "REJECTED") {
-        return { isDuplicate: true, status: payout.status };
+        return { isDuplicate: true, status: payout.status, notification: null };
       }
 
       // Guard: Check if compensating refund already exists for this payout
@@ -782,7 +852,7 @@ export async function handlePayoutCallback(
         },
       });
       if (existingRefund) {
-        return { isDuplicate: true, status: payout.status };
+        return { isDuplicate: true, status: payout.status, notification: null };
       }
 
       validatePayoutTransition(payout.status, "FAILED");
@@ -820,11 +890,44 @@ export async function handlePayoutCallback(
         },
       });
 
-      return { isDuplicate: false, status: updated.status };
+      return {
+        isDuplicate: false,
+        status: updated.status,
+        notification: {
+          type: "FAILED" as const,
+          userId: updated.userId,
+          payoutId: updated.id,
+          amount: updated.amount.toFixed(2),
+          reason: updated.failureReason,
+        },
+      };
     }
 
-    return { isDuplicate: false, status: payout.status };
+    return { isDuplicate: false, status: payout.status, notification: null };
   }, INTERACTIVE_TX_OPTIONS);
+
+  if (!txOutcome.isDuplicate && txOutcome.notification) {
+    if (txOutcome.notification.type === "PAID") {
+      await notifyWithdrawalCompleted({
+        userId: txOutcome.notification.userId,
+        payoutId: txOutcome.notification.payoutId,
+        amount: txOutcome.notification.amount,
+        providerReference: txOutcome.notification.providerReference,
+      });
+    } else {
+      await notifyWithdrawalFailed({
+        userId: txOutcome.notification.userId,
+        payoutId: txOutcome.notification.payoutId,
+        amount: txOutcome.notification.amount,
+        reason: txOutcome.notification.reason,
+      });
+    }
+  }
+
+  return {
+    isDuplicate: txOutcome.isDuplicate,
+    status: txOutcome.status,
+  };
 }
 
 /**

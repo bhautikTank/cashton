@@ -2,6 +2,13 @@ import { prisma, INTERACTIVE_TX_OPTIONS } from "@/src/lib/prisma";
 import { Prisma, CashbackStatus } from "@/src/generated/prisma/client";
 import { creditCashbackToWallet } from "@/src/modules/wallet/wallet.service";
 import { executeMultiStageReversal } from "@/src/modules/wallet/debt.service";
+import {
+  alertAdminDebtCreated,
+  notifyCashbackConfirmed,
+  notifyCashbackRejected,
+  notifyCashbackReversed,
+  notifyDebtCreated,
+} from "@/src/lib/notifications/notification.service";
 
 export interface CreateCashbackInput {
   userId: string;
@@ -92,7 +99,7 @@ export async function updateCashbackStatus(
 
   // If transitioning to CONFIRMED, atomically credit the user's wallet with hold-back and debt offset
   if (newStatus === "CONFIRMED") {
-    return creditCashbackToWallet({
+    const creditResult = await creditCashbackToWallet({
       userId: cashback.userId,
       cashbackId: cashback.id,
       amount: cashback.amount,
@@ -100,6 +107,17 @@ export async function updateCashbackStatus(
       provider: options?.provider,
       tx: options?.tx,
     });
+
+    if (!options?.tx && !creditResult.isDuplicate) {
+      await notifyCashbackConfirmed({
+        userId: cashback.userId,
+        cashbackId: cashback.id,
+        amount: cashback.amount.toFixed(2),
+        debtOffset: creditResult.debtOffset,
+      });
+    }
+
+    return creditResult;
   }
 
   // If reversing a CONFIRMED cashback, atomically execute multi-stage draw-down
@@ -123,21 +141,53 @@ export async function updateCashbackStatus(
       });
     }
 
-    return prisma.$transaction(async (tx) => {
-      await executeMultiStageReversal(tx, {
+    const txOutcome = await prisma.$transaction(async (tx) => {
+      const revResult = await executeMultiStageReversal(tx, {
         cashbackId: cashback.id,
         amount: reversalAmount,
         eventKey,
         reason,
       });
 
-      return tx.cashback.findUnique({
+      const updatedCashback = await tx.cashback.findUnique({
         where: { id: cashbackId },
       });
+
+      return { revResult, updatedCashback };
     }, INTERACTIVE_TX_OPTIONS);
+
+    if (!txOutcome.revResult.isDuplicate) {
+      const debtCreatedStr =
+        "debtCreated" in txOutcome.revResult ? txOutcome.revResult.debtCreated : null;
+      await notifyCashbackReversed({
+        userId: cashback.userId,
+        cashbackId: cashback.id,
+        amount: reversalAmount.toFixed(2),
+        reason,
+        debtCreated: debtCreatedStr,
+      });
+
+      if (txOutcome.revResult.debtId && debtCreatedStr && Number(debtCreatedStr) > 0) {
+        await notifyDebtCreated({
+          userId: cashback.userId,
+          debtId: txOutcome.revResult.debtId,
+          amount: debtCreatedStr,
+          reason,
+        });
+        await alertAdminDebtCreated({
+          debtId: txOutcome.revResult.debtId,
+          userId: cashback.userId,
+          amount: debtCreatedStr,
+          originatingCashbackId: cashback.id,
+          reason,
+        });
+      }
+    }
+
+    return txOutcome.updatedCashback;
   }
 
-  return db.cashback.update({
+  const updated = await db.cashback.update({
     where: { id: cashbackId },
     data: {
       status: newStatus,
@@ -145,4 +195,15 @@ export async function updateCashbackStatus(
       ...(reason ? { rejectionReason: reason } : {}),
     },
   });
+
+  if (!options?.tx && newStatus === "REJECTED") {
+    await notifyCashbackRejected({
+      userId: updated.userId,
+      cashbackId: updated.id,
+      amount: updated.amount.toFixed(2),
+      reason,
+    });
+  }
+
+  return updated;
 }
