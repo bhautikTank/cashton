@@ -114,6 +114,7 @@ enum NotificationType {
   CASHBACK_CONFIRMED
   CASHBACK_REJECTED
   CASHBACK_REVERSED
+  CASHBACK_HOLD_RELEASED
   DEBT_CREATED
   DEBT_RESOLVED
   WITHDRAWAL_REQUESTED
@@ -131,6 +132,8 @@ enum NotificationType {
 enum NotificationStatus {
   SENT
   FAILED
+  PROCESSING
+  PERMANENT_FAILURE
 }
 
 model User {
@@ -504,8 +507,15 @@ model NotificationLog {
   referenceId       String
   recipient         String
   subject           String
+  payload           Json?
   status            NotificationStatus
+  attemptCount      Int                @default(1)
+  lastAttemptAt     DateTime?
+  nextRetryAt       DateTime?
+  claimedAt         DateTime?
+  claimedBy         String?
   providerMessageId String?
+  errorCode         String?
   errorMessage      String?
   sentAt            DateTime           @default(now())
   createdAt         DateTime           @default(now())
@@ -514,4 +524,5 @@ model NotificationLog {
   @@index([referenceId])
   @@index([type, sentAt])
   @@index([status])
+  @@index([status, nextRetryAt, claimedAt])
 }

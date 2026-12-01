@@ -1,7 +1,7 @@
 import { createClient } from "@/src/lib/supabase/server";
 import { prisma } from "@/src/lib/prisma";
 import type { RegisterInput, LoginInput } from "@/src/lib/validations/auth.schema";
-import { sendWelcomeEmail } from "@/src/lib/notifications/email.service";
+import { notifyWelcome } from "@/src/lib/notifications/notification.service";
 
 export async function register(input: RegisterInput) {
   const supabase = await createClient();
@@ -99,8 +99,13 @@ export async function register(input: RegisterInput) {
       update: {},
     });
 
-    // Send welcome email asynchronously (non-blocking)
-    sendWelcomeEmail({ email: profile.email, name: profile.name }).catch(() => {});
+    // Dispatch auditable, idempotent welcome email after profile & wallet persistence commit.
+    // Awaited so Vercel serverless does not freeze mid-request; never throws or rolls back registration.
+    await notifyWelcome({
+      userId: profile.id,
+      email: profile.email,
+      name: profile.name,
+    });
 
     return {
       success: true,

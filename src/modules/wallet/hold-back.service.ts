@@ -1,5 +1,6 @@
 import { prisma } from "@/src/lib/prisma";
 import { Prisma } from "@/src/generated/prisma/client";
+import { notifyCashbackHoldReleased } from "@/src/lib/notifications/notification.service";
 
 export interface HoldReleaseResult {
   processedCount: number;
@@ -101,10 +102,15 @@ export async function processEligibleHoldReleases(
         return amountToRelease;
       });
 
-      if (releaseAmount) {
+      if (releaseAmount && releaseAmount.greaterThan(0)) {
         processedCount++;
         totalReleased = totalReleased.plus(releaseAmount);
         releasedIds.push(cb.id);
+        await notifyCashbackHoldReleased({
+          userId: cb.userId,
+          cashbackId: cb.id,
+          amount: releaseAmount.toFixed(2),
+        });
       } else {
         skippedCount++;
       }

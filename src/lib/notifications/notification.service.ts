@@ -1,10 +1,18 @@
-import { prisma } from "@/src/lib/prisma";
+import crypto from "crypto";
+import { prisma, INTERACTIVE_TX_OPTIONS } from "@/src/lib/prisma";
 import { NotificationType, Prisma } from "@/src/generated/prisma/client";
-import { send, type EmailSendResult } from "./email.service";
+import { send, redactSensitiveText, type EmailSendResult } from "./email.service";
 import type { EmailTemplateDataMap } from "./templates";
 
 const DEFAULT_LARGE_WITHDRAWAL_THRESHOLD = "5000.00";
 const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export const MAX_NOTIFICATION_ATTEMPTS = 5;
+export const BASE_RETRY_DELAY_SECONDS = 60;
+export const MAX_RETRY_DELAY_SECONDS = 3600;
+export const STALE_CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_RETRY_BATCH_SIZE = 25;
+const MAX_RETRY_BATCH_SIZE = 100;
 
 export interface NotificationDispatchResult {
   attempted: boolean;
@@ -13,6 +21,26 @@ export interface NotificationDispatchResult {
   notificationLogId?: string;
   providerMessageId?: string;
   error?: string;
+  errorCode?: string;
+}
+
+export interface RetryBatchResult {
+  processed: number;
+  sent: number;
+  failed: number;
+  permanentFailures: number;
+  skipped: number;
+}
+
+interface ClaimedNotificationRow {
+  id: string;
+  userId: string | null;
+  type: NotificationType;
+  referenceId: string;
+  recipient: string;
+  subject: string;
+  payload: Prisma.JsonValue;
+  attemptCount: number;
 }
 
 export function getAdminAlertEmails(): string[] {
@@ -43,6 +71,22 @@ export function getAdminLargeWithdrawalThreshold(): Prisma.Decimal {
   return new Prisma.Decimal(DEFAULT_LARGE_WITHDRAWAL_THRESHOLD);
 }
 
+export function calculateNextRetryAt(
+  attemptCount: number,
+  retryAfterSeconds?: number,
+  now: Date = new Date()
+): Date {
+  const expSeconds = Math.min(
+    BASE_RETRY_DELAY_SECONDS * Math.pow(2, Math.max(attemptCount - 1, 0)),
+    MAX_RETRY_DELAY_SECONDS
+  );
+  const delaySeconds =
+    retryAfterSeconds && retryAfterSeconds > 0
+      ? Math.max(expSeconds, Math.min(retryAfterSeconds, 86400))
+      : expSeconds;
+  return new Date(now.getTime() + delaySeconds * 1000);
+}
+
 function isMissingNotificationTableError(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     return error.code === "P2021" || error.code === "P2010";
@@ -56,6 +100,16 @@ async function resolveUserRecipient(userId: string): Promise<{ email: string; na
     where: { id: userId },
     select: { email: true, name: true },
   });
+}
+
+function sanitizeRecipients(list: string[]): string[] {
+  return Array.from(
+    new Set(list.map((entry) => entry.trim()).filter((entry) => entry.length > 0))
+  );
+}
+
+function sanitizeJsonPayload(data: Record<string, unknown>): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(data)) as Prisma.InputJsonValue;
 }
 
 /**
@@ -72,32 +126,83 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
   skipIdempotency?: boolean;
 }): Promise<NotificationDispatchResult> {
   try {
+    let existingFailedRow: { id: string; attemptCount: number } | null = null;
+
     if (!params.skipIdempotency) {
       try {
-        const existingSent = await prisma.notificationLog.findFirst({
+        const existingLogs = await prisma.notificationLog.findMany({
           where: {
             userId: params.userId,
             type: params.type,
             referenceId: params.referenceId,
-            status: "SENT",
+            status: { in: ["SENT", "PROCESSING", "PERMANENT_FAILURE", "FAILED"] },
           },
-          select: { id: true, providerMessageId: true },
+          orderBy: { createdAt: "desc" },
+          select: { id: true, status: true, attemptCount: true, claimedAt: true, providerMessageId: true },
         });
 
-        if (existingSent) {
+        const sentRow = existingLogs.find((r) => r.status === "SENT");
+        if (sentRow) {
           return {
             attempted: false,
             delivered: false,
             skippedDuplicate: true,
-            notificationLogId: existingSent.id,
-            providerMessageId: existingSent.providerMessageId ?? undefined,
+            notificationLogId: sentRow.id,
+            providerMessageId: sentRow.providerMessageId ?? undefined,
           };
+        }
+
+        const permanentRow = existingLogs.find((r) => r.status === "PERMANENT_FAILURE");
+        if (permanentRow) {
+          return {
+            attempted: false,
+            delivered: false,
+            skippedDuplicate: true,
+            notificationLogId: permanentRow.id,
+            errorCode: "PERMANENT_FAILURE",
+          };
+        }
+
+        const nowMs = Date.now();
+        const activeProcessing = existingLogs.find(
+          (r) =>
+            r.status === "PROCESSING" &&
+            r.claimedAt &&
+            nowMs - r.claimedAt.getTime() < STALE_CLAIM_TIMEOUT_MS
+        );
+        if (activeProcessing) {
+          return {
+            attempted: false,
+            delivered: false,
+            skippedDuplicate: true,
+            notificationLogId: activeProcessing.id,
+          };
+        }
+
+        const failedCandidate = existingLogs.find((r) => r.status === "FAILED");
+        if (failedCandidate) {
+          if (failedCandidate.attemptCount >= MAX_NOTIFICATION_ATTEMPTS) {
+            return {
+              attempted: false,
+              delivered: false,
+              skippedDuplicate: true,
+              notificationLogId: failedCandidate.id,
+              errorCode: "MAX_ATTEMPTS_EXCEEDED",
+            };
+          }
+          existingFailedRow = { id: failedCandidate.id, attemptCount: failedCandidate.attemptCount };
         }
       } catch (lookupError: unknown) {
         if (isMissingNotificationTableError(lookupError)) {
-          console.warn("[Notification Service] NotificationLog table unavailable; continuing without dedupe.");
+          console.warn("[Notification Service] NotificationLog unavailable; continuing without dedupe", {
+            type: params.type,
+            referenceId: params.referenceId,
+          });
         } else {
-          console.error("[Notification Service] Idempotency lookup failed:", lookupError);
+          console.error("[Notification Service] Idempotency lookup failed", {
+            type: params.type,
+            referenceId: params.referenceId,
+          });
         }
       }
     }
@@ -106,18 +211,23 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
     const templateData: Record<string, unknown> = { ...(params.data as Record<string, unknown>) };
 
     if (params.recipientOverride) {
-      recipients = Array.isArray(params.recipientOverride)
-        ? params.recipientOverride.map((r) => r.trim()).filter(Boolean)
-        : [params.recipientOverride.trim()].filter(Boolean);
+      recipients = sanitizeRecipients(
+        Array.isArray(params.recipientOverride) ? params.recipientOverride : [params.recipientOverride]
+      );
     } else if (params.userId) {
       const user = await resolveUserRecipient(params.userId);
       if (!user || !user.email) {
-        console.warn(`[Notification Service] User ${params.userId} missing email for ${params.type}.`);
+        console.warn("[Notification Service] Recipient email unavailable", {
+          type: params.type,
+          referenceId: params.referenceId,
+          recipientCount: 0,
+        });
         return {
           attempted: false,
           delivered: false,
           skippedDuplicate: false,
           error: "Recipient email not found",
+          errorCode: "NO_RECIPIENTS",
         };
       }
       recipients = [user.email];
@@ -128,19 +238,25 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
       recipients = getAdminAlertEmails();
       if (recipients.length === 0) {
         if (process.env.NODE_ENV !== "test") {
-          console.warn(
-            `[Notification Service] Skipping admin alert ${params.type} (${params.referenceId}): ADMIN_ALERT_EMAILS is not configured.`
-          );
+          console.warn("[Notification Service] Admin alert skipped", {
+            type: params.type,
+            referenceId: params.referenceId,
+            recipientCount: 0,
+            errorCode: "ADMIN_ALERT_EMAILS_UNSET",
+          });
         }
         return {
           attempted: false,
           delivered: false,
           skippedDuplicate: false,
           error: "ADMIN_ALERT_EMAILS is not configured",
+          errorCode: "ADMIN_ALERT_EMAILS_UNSET",
         };
       }
     }
 
+    const now = new Date();
+    const attemptNumber = existingFailedRow ? existingFailedRow.attemptCount + 1 : 1;
     const sendResult: EmailSendResult = await send(
       recipients,
       params.subject,
@@ -149,28 +265,72 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
     );
 
     const recipientLabel = recipients.join(", ");
+    const safeErrorMessage = sendResult.delivered
+      ? null
+      : redactSensitiveText(
+          sendResult.error ?? sendResult.skippedReason ?? "Email delivery failed"
+        ).slice(0, 1000);
+
+    const isRetryable = sendResult.retryable ?? false;
+    const nextStatus = sendResult.delivered
+      ? "SENT"
+      : !isRetryable || attemptNumber >= MAX_NOTIFICATION_ATTEMPTS
+      ? "PERMANENT_FAILURE"
+      : "FAILED";
+    const nextRetryAt =
+      nextStatus === "FAILED"
+        ? calculateNextRetryAt(attemptNumber, sendResult.retryAfterSeconds, now)
+        : null;
+
     let notificationLogId: string | undefined;
 
     try {
-      const logEntry = await prisma.notificationLog.create({
-        data: {
-          userId: params.userId,
-          type: params.type,
-          referenceId: params.referenceId,
-          recipient: recipientLabel,
-          subject: params.subject,
-          status: sendResult.delivered ? "SENT" : "FAILED",
-          providerMessageId: sendResult.providerMessageId ?? null,
-          errorMessage: sendResult.delivered
-            ? null
-            : (sendResult.error ?? sendResult.skippedReason ?? "Email delivery failed").slice(0, 1000),
-          sentAt: new Date(),
-        },
-        select: { id: true },
-      });
-      notificationLogId = logEntry.id;
+      const payloadJson = sanitizeJsonPayload(templateData);
+
+      if (existingFailedRow) {
+        const updated = await prisma.notificationLog.update({
+          where: { id: existingFailedRow.id },
+          data: {
+            recipient: recipientLabel,
+            subject: params.subject,
+            payload: payloadJson,
+            status: nextStatus,
+            attemptCount: attemptNumber,
+            lastAttemptAt: now,
+            nextRetryAt,
+            claimedAt: null,
+            claimedBy: null,
+            providerMessageId: sendResult.providerMessageId ?? null,
+            errorCode: sendResult.delivered ? null : (sendResult.errorCode ?? null),
+            errorMessage: safeErrorMessage,
+            sentAt: now,
+          },
+          select: { id: true },
+        });
+        notificationLogId = updated.id;
+      } else {
+        const logEntry = await prisma.notificationLog.create({
+          data: {
+            userId: params.userId,
+            type: params.type,
+            referenceId: params.referenceId,
+            recipient: recipientLabel,
+            subject: params.subject,
+            payload: payloadJson,
+            status: nextStatus,
+            attemptCount: attemptNumber,
+            lastAttemptAt: now,
+            nextRetryAt,
+            providerMessageId: sendResult.providerMessageId ?? null,
+            errorCode: sendResult.delivered ? null : (sendResult.errorCode ?? null),
+            errorMessage: safeErrorMessage,
+            sentAt: now,
+          },
+          select: { id: true },
+        });
+        notificationLogId = logEntry.id;
+      }
     } catch (logError: unknown) {
-      // Partial unique index violation means a concurrent worker just logged SENT for this key
       if (logError instanceof Prisma.PrismaClientKnownRequestError && logError.code === "P2002") {
         return {
           attempted: true,
@@ -201,7 +361,11 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
         }
       }
       if (!isMissingNotificationTableError(logError)) {
-        console.error("[Notification Service] Failed to write NotificationLog:", logError);
+        console.error("[Notification Service] Failed to persist NotificationLog", {
+          type: params.type,
+          referenceId: params.referenceId,
+          recipientCount: recipients.length,
+        });
       }
     }
 
@@ -212,17 +376,296 @@ export async function dispatchIdempotentNotification<T extends NotificationType>
       notificationLogId,
       providerMessageId: sendResult.providerMessageId,
       error: sendResult.error,
+      errorCode: sendResult.errorCode,
     };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[Notification Service] Unexpected failure dispatching ${params.type}:`, message);
+    const safeMsg = redactSensitiveText(error instanceof Error ? error.message : String(error));
+    console.error("[Notification Service] Unexpected dispatch failure", {
+      type: params.type,
+      referenceId: params.referenceId,
+      errorCode: "DISPATCH_EXCEPTION",
+    });
     return {
       attempted: false,
       delivered: false,
       skippedDuplicate: false,
-      error: message,
+      error: safeMsg,
+      errorCode: "DISPATCH_EXCEPTION",
     };
   }
+}
+
+/**
+ * Concurrency-safe batch retry worker for failed notifications.
+ * 1. Atomically reclaims stale PROCESSING locks (>5m) and claims up to `batchSize`
+ *    eligible FAILED rows using PostgreSQL `FOR UPDATE SKIP LOCKED` in a short tx.
+ * 2. Executes Resend HTTP calls completely outside any open database transaction.
+ * 3. Updates claimed rows conditionally (`claimedBy = workerId`) to SENT, FAILED (with
+ *    exponential backoff or Retry-After), or PERMANENT_FAILURE.
+ */
+export async function retryFailedNotifications(options?: {
+  batchSize?: number;
+  now?: Date;
+}): Promise<RetryBatchResult> {
+  const batchSize = Math.min(
+    Math.max(options?.batchSize ?? DEFAULT_RETRY_BATCH_SIZE, 1),
+    MAX_RETRY_BATCH_SIZE
+  );
+  const now = options?.now ?? new Date();
+  const staleCutoff = new Date(now.getTime() - STALE_CLAIM_TIMEOUT_MS);
+  const nowIso = now.toISOString();
+  const staleCutoffIso = staleCutoff.toISOString();
+  const workerId = crypto.randomUUID();
+
+  // Step 1: Reclaim stale claims and atomically claim due rows in a short DB transaction (no HTTP calls inside)
+  const claimedRows = await prisma.$transaction(async (tx) => {
+    // Run stale-claim reset as a separate statement first so candidates in the same tx see recovered rows
+    await tx.$executeRaw`
+      UPDATE "NotificationLog"
+      SET status = 'FAILED'::"NotificationStatus",
+          "claimedAt" = NULL,
+          "claimedBy" = NULL
+      WHERE status = 'PROCESSING'::"NotificationStatus"
+        AND "claimedAt" < ${staleCutoffIso}::timestamp
+    `;
+
+    return tx.$queryRaw<ClaimedNotificationRow[]>`
+      WITH candidates AS (
+        SELECT nl.id
+        FROM "NotificationLog" nl
+        WHERE nl.status = 'FAILED'::"NotificationStatus"
+          AND nl."attemptCount" < ${MAX_NOTIFICATION_ATTEMPTS}
+          AND (nl."nextRetryAt" IS NULL OR nl."nextRetryAt" <= ${nowIso}::timestamp)
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "NotificationLog" s
+            WHERE s.status = 'SENT'::"NotificationStatus"
+              AND COALESCE(s."userId", '__ADMIN__') = COALESCE(nl."userId", '__ADMIN__')
+              AND s.type = nl.type
+              AND s."referenceId" = nl."referenceId"
+          )
+        ORDER BY COALESCE(nl."nextRetryAt", nl."createdAt") ASC
+        LIMIT ${batchSize}
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE "NotificationLog" target
+      SET status = 'PROCESSING'::"NotificationStatus",
+          "claimedAt" = ${nowIso}::timestamp,
+          "claimedBy" = ${workerId}
+      FROM candidates
+      WHERE target.id = candidates.id
+      RETURNING
+        target.id,
+        target."userId",
+        target.type,
+        target."referenceId",
+        target.recipient,
+        target.subject,
+        target.payload,
+        target."attemptCount"
+    `;
+  }, INTERACTIVE_TX_OPTIONS);
+
+  let processed = 0;
+  let sent = 0;
+  let failed = 0;
+  let permanentFailures = 0;
+  let skipped = 0;
+
+  // Step 2: Deliver outside DB transaction and finalize each claimed row
+  for (const row of claimedRows) {
+    processed++;
+
+    try {
+      // Belt-and-suspenders guard against concurrent SENT insert
+      const alreadySent = await prisma.notificationLog.findFirst({
+        where: {
+          userId: row.userId,
+          type: row.type,
+          referenceId: row.referenceId,
+          status: "SENT",
+        },
+        select: { id: true },
+      });
+
+      if (alreadySent) {
+        await prisma.notificationLog.updateMany({
+          where: { id: row.id, claimedBy: workerId },
+          data: {
+            status: "PERMANENT_FAILURE",
+            errorCode: "DUPLICATE_ALREADY_SENT",
+            errorMessage: "Skipped retry because a SENT log already exists",
+            nextRetryAt: null,
+            claimedAt: null,
+            claimedBy: null,
+          },
+        });
+        skipped++;
+        continue;
+      }
+
+      const recipients = sanitizeRecipients(row.recipient.split(","));
+      const validRecipients = recipients.filter((email) => BASIC_EMAIL_REGEX.test(email));
+      const payloadObj =
+        row.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
+          ? (row.payload as EmailTemplateDataMap[typeof row.type])
+          : null;
+
+      if (validRecipients.length === 0 || !payloadObj) {
+        const reasonCode = validRecipients.length === 0 ? "INVALID_RECIPIENT" : "MISSING_PAYLOAD";
+        await prisma.notificationLog.updateMany({
+          where: { id: row.id, claimedBy: workerId },
+          data: {
+            status: "PERMANENT_FAILURE",
+            attemptCount: row.attemptCount + 1,
+            lastAttemptAt: new Date(),
+            nextRetryAt: null,
+            claimedAt: null,
+            claimedBy: null,
+            errorCode: reasonCode,
+            errorMessage:
+              validRecipients.length === 0
+                ? "Cannot retry: invalid recipient address"
+                : "Cannot retry: notification template payload missing",
+          },
+        });
+        failed++;
+        permanentFailures++;
+        continue;
+      }
+
+      const attemptTime = new Date();
+      const nextAttemptCount = row.attemptCount + 1;
+      const sendResult = await send(validRecipients, row.subject, row.type, payloadObj);
+
+      if (sendResult.delivered) {
+        try {
+          const upd = await prisma.notificationLog.updateMany({
+            where: { id: row.id, claimedBy: workerId },
+            data: {
+              status: "SENT",
+              attemptCount: nextAttemptCount,
+              lastAttemptAt: attemptTime,
+              nextRetryAt: null,
+              claimedAt: null,
+              claimedBy: null,
+              providerMessageId: sendResult.providerMessageId ?? null,
+              errorCode: null,
+              errorMessage: null,
+              sentAt: attemptTime,
+            },
+          });
+          if (upd.count > 0) {
+            sent++;
+          } else {
+            skipped++;
+          }
+        } catch (err: unknown) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+            await prisma.notificationLog
+              .updateMany({
+                where: { id: row.id, claimedBy: workerId },
+                data: {
+                  status: "PERMANENT_FAILURE",
+                  errorCode: "DUPLICATE_ALREADY_SENT",
+                  errorMessage: "Duplicate prevented by SENT unique index",
+                  nextRetryAt: null,
+                  claimedAt: null,
+                  claimedBy: null,
+                },
+              })
+              .catch(() => {});
+            skipped++;
+          } else {
+            throw err;
+          }
+        }
+        continue;
+      }
+
+      const isPermanent =
+        sendResult.retryable === false || nextAttemptCount >= MAX_NOTIFICATION_ATTEMPTS;
+      const nextRetryAt = isPermanent
+        ? null
+        : calculateNextRetryAt(nextAttemptCount, sendResult.retryAfterSeconds, attemptTime);
+      const safeError = redactSensitiveText(
+        sendResult.error ?? sendResult.skippedReason ?? "Retry delivery failed"
+      ).slice(0, 1000);
+
+      await prisma.notificationLog.updateMany({
+        where: { id: row.id, claimedBy: workerId },
+        data: {
+          status: isPermanent ? "PERMANENT_FAILURE" : "FAILED",
+          attemptCount: nextAttemptCount,
+          lastAttemptAt: attemptTime,
+          nextRetryAt,
+          claimedAt: null,
+          claimedBy: null,
+          errorCode: sendResult.errorCode ?? "PROVIDER_ERROR",
+          errorMessage: safeError,
+        },
+      });
+
+      failed++;
+      if (isPermanent) {
+        permanentFailures++;
+      }
+    } catch (rowError: unknown) {
+      console.error("[Notification Service] Retry worker row error", {
+        notificationLogId: row.id,
+        type: row.type,
+        referenceId: row.referenceId,
+        errorCode: "RETRY_WORKER_ERROR",
+      });
+      const attemptTime = new Date();
+      const nextAttemptCount = row.attemptCount + 1;
+      const exhausted = nextAttemptCount >= MAX_NOTIFICATION_ATTEMPTS;
+      await prisma.notificationLog
+        .updateMany({
+          where: { id: row.id, claimedBy: workerId },
+          data: {
+            status: exhausted ? "PERMANENT_FAILURE" : "FAILED",
+            attemptCount: nextAttemptCount,
+            lastAttemptAt: attemptTime,
+            nextRetryAt: exhausted ? null : calculateNextRetryAt(nextAttemptCount, undefined, attemptTime),
+            claimedAt: null,
+            claimedBy: null,
+            errorCode: "RETRY_WORKER_ERROR",
+            errorMessage: redactSensitiveText(
+              rowError instanceof Error ? rowError.message : "Retry worker failure"
+            ).slice(0, 1000),
+          },
+        })
+        .catch(() => {});
+      failed++;
+      if (exhausted) permanentFailures++;
+    }
+  }
+
+  return {
+    processed,
+    sent,
+    failed,
+    permanentFailures,
+    skipped,
+  };
+}
+
+export async function notifyWelcome(params: {
+  userId: string;
+  email: string;
+  name: string | null;
+}) {
+  return dispatchIdempotentNotification({
+    userId: params.userId,
+    type: "WELCOME",
+    referenceId: params.userId,
+    subject: "Welcome to CashTon",
+    recipientOverride: params.email,
+    data: {
+      name: params.name,
+    },
+  });
 }
 
 export async function notifyCashbackConfirmed(params: {
@@ -284,6 +727,23 @@ export async function notifyCashbackReversed(params: {
       cashbackId: params.cashbackId,
       reason: params.reason,
       debtCreated: params.debtCreated,
+    },
+  });
+}
+
+export async function notifyCashbackHoldReleased(params: {
+  userId: string;
+  cashbackId: string;
+  amount: string;
+}) {
+  return dispatchIdempotentNotification({
+    userId: params.userId,
+    type: "CASHBACK_HOLD_RELEASED",
+    referenceId: params.cashbackId,
+    subject: `Cashback released: INR ${params.amount} now withdrawable`,
+    data: {
+      amount: params.amount,
+      cashbackId: params.cashbackId,
     },
   });
 }

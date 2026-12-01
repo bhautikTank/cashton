@@ -27,6 +27,11 @@ export interface EmailTemplateDataMap {
     reason?: string | null;
     debtCreated?: string | null;
   };
+  CASHBACK_HOLD_RELEASED: {
+    name?: string | null;
+    amount: string;
+    cashbackId: string;
+  };
   DEBT_CREATED: {
     name?: string | null;
     amount: string;
@@ -238,6 +243,20 @@ export function renderEmailTemplate<T extends EmailTemplateName>(
         summary: `Cashback of INR ${d.amount} was reversed by the merchant/network.`,
         details,
         ctaLabel: "Review Wallet",
+        ctaPath: "/wallet",
+      });
+    }
+
+    case "CASHBACK_HOLD_RELEASED": {
+      const d = data as EmailTemplateDataMap["CASHBACK_HOLD_RELEASED"];
+      return renderLayout({
+        heading: "Cashback Released to Available Balance",
+        summary: `Cashback of INR ${d.amount} has completed its hold period and is now available for withdrawal.`,
+        details: [
+          { label: "Released Amount", value: `INR ${d.amount}` },
+          { label: "Cashback ID", value: d.cashbackId },
+        ],
+        ctaLabel: "View Wallet",
         ctaPath: "/wallet",
       });
     }

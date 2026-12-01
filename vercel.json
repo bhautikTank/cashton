@@ -8,6 +8,10 @@
     {
       "path": "/api/cron/flipkart-reports",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/retry-notifications",
+      "schedule": "0 4 * * *"
     }
   ]
 }
