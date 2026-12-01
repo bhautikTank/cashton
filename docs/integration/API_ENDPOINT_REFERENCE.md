@@ -1,0 +1,303 @@
+# CashTon API Endpoint Reference (`API_ENDPOINT_REFERENCE.md`)
+
+> **PRE-INTEGRATION PREPARATION ONLY — DO NOT INTEGRATE YET**  
+> This document describes the backend APIs currently present in the CashTon repository (`cashton/app/api/**`) for frontend architecture study and planning. **This is NOT an approval to begin frontend-backend integration.** Several endpoints are `PARTIALLY TESTED`, `NOT VERIFIED`, `IN DEVELOPMENT`, or `INTERNAL ONLY`, and remaining backend phases, security audits, and owner sign-off must finish before integration starts.
+
+**Repository Source Verified:** `cashton/app/api/**/route.ts`, `cashton/src/lib/validations/*.ts`, `cashton/src/modules/**`  
+**Deployed Production Snapshot (`main` `89b79a5`):** `https://cashton.vercel.app`  
+**Local Uncommitted Changes Present (`IN DEVELOPMENT`):** Phase 9.1 (`retry-notifications` cron & `CASHBACK_HOLD_RELEASED` emails)  
+**Auth Transport:** HttpOnly Supabase SSR cookies (`@supabase/ssr`, refreshed by `cashton/proxy.ts`)
+
+---
+
+## Documentation Status Labels
+
+Every endpoint in this reference uses the standardized status labels below:
+
+| Label | Definition |
+| --- | --- |
+| `IMPLEMENTED` | Route handler and backing service exist in source code. |
+| `TESTED` | Has supporting automated test coverage (exact script and scope cited). |
+| `PARTIALLY TESTED` | Only partial behavior verified (e.g., service logic or RBAC `401`/`403` tested, HTTP happy path or live external call unverified). |
+| `NOT VERIFIED` | Implementation exists in source code, but automated HTTP verification evidence is insufficient/absent. |
+| `IN DEVELOPMENT` | Present locally in uncommitted workspace or awaiting final release/deployment. |
+| `PLANNED` | Intended for a future phase. |
+| `NOT IMPLEMENTED` | No route handler implementation exists in source code. |
+| `INTERNAL ONLY` | Cron or external webhook endpoint; never exposed to or called by frontend UI. |
+| `PROPOSED` | Suggested future API contract only — **not approved**. |
+
+---
+
+## Part I: Implemented Frontend-Facing APIs (`41` Route Files)
+
+### Quick Overview Table
+
+| Endpoint (`route.ts`) | Methods | Auth | Status & Test Scope |
+| --- | --- | --- | --- |
+| `/api/health/db` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`chaos-security-tester.mjs`, `comprehensive-security-audit.mjs`, `7-chaos`) |
+| `/api/auth/register` | `POST` | Public | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `test-phase9-notifications.mjs`) — *local Phase 9.1 welcome await `IN DEVELOPMENT`* |
+| `/api/auth/login` | `POST` | Public | `IMPLEMENTED`, `TESTED` (`test-runner`, `chaos-security-tester`, `2-integration-contracts`, `5-security`) |
+| `/api/auth/logout` | `POST` | Cookie | `IMPLEMENTED`, `TESTED` (`comprehensive-security-audit.mjs`) |
+| `/api/auth/me` | `GET` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `comprehensive-security-audit`, `2-integration-contracts`) |
+| `/api/users/profile` | `GET`, `PATCH` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `5-security`, `7-chaos`) |
+| `/api/users/payout-details` | `GET`, `POST` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `5-security`, `chaos-security-tester`) |
+| `/api/wallet` | `GET` | `requireAuth` | `IMPLEMENTED`, `NOT VERIFIED` *(delegates directly to `/api/wallet/summary` handler; alias itself not HTTP-tested)* |
+| `/api/wallet/summary` | `GET` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `chaos-security-tester`, `comprehensive-security-audit`) |
+| `/api/wallet/withdrawals` | `GET`, `POST` | `requireAuth` | `IMPLEMENTED`, `PARTIALLY TESTED` *(service `createWithdrawalRequest`/`listPayouts` & schema tested in 33 DB scenarios via `8-withdrawal-payout.mjs` + Phase 8.1 E2E; standalone HTTP route wrapper not isolated in script)* |
+| `/api/wallet/debts/[id]/dispute` | `POST` | `requireAuth` | `IMPLEMENTED`, `NOT VERIFIED` *(mock debt freeze logic tested in `test-part-b-wallet-debt.mjs`; live DB/HTTP `/dispute` route has no automated HTTP test)* |
+| `/api/merchants` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `comprehensive-security-audit`) |
+| `/api/merchants/[id]` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`chaos-security-tester.mjs`) |
+| `/api/deals` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36, `7-chaos`) |
+| `/api/deals/[slug]` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36) |
+| `/api/deals/[slug]/click` | `POST` | Optional Auth | `IMPLEMENTED`, `TESTED` (`test-phase5.mjs` 33/33, `test-phase6`, `test-phase7`) |
+| `/api/go/[clickId]` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`test-phase5.mjs` 33/33, `comprehensive-security-audit`) |
+| `/api/coupons` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36, `7-chaos`) |
+| `/api/coupons/[id]` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36) |
+| `/api/admin/check` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `comprehensive-security-audit`, `5-security`) |
+| `/api/admin/merchants` | `GET`, `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `2-integration-contracts`, `5-security`, `test-phase5/6/7`) |
+| `/api/admin/merchants/[id]` | `PATCH`, `DELETE` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(`DELETE` deactivation tested in `chaos-security-tester.mjs`; `PATCH` route unverified by script)* |
+| `/api/admin/deals` | `GET`, `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs`, `2-integration-contracts`, `5-security`) |
+| `/api/admin/deals/[id]` | `GET`, `PATCH`, `DELETE` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36) |
+| `/api/admin/coupons` | `GET`, `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36, `5-security`) |
+| `/api/admin/coupons/[id]` | `GET`, `PATCH`, `DELETE` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase4.mjs` 36/36) |
+| `/api/admin/campaigns` | `GET`, `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase7.mjs` 31/31, `2-integration-contracts`, `5-security`) |
+| `/api/admin/campaigns/[id]` | `GET`, `PATCH`, `DELETE` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase7.mjs` 31/31) |
+| `/api/admin/affiliate-clicks` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase5.mjs` 33/33, `5-security`) |
+| `/api/admin/affiliate-clicks/summary` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase5.mjs` 33/33, `5-security`) |
+| `/api/admin/conversions` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase6.mjs` 41/41, `5-security`) |
+| `/api/admin/conversions/summary` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase6.mjs` 41/41) |
+| `/api/admin/conversions/[id]` | `GET` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase6.mjs` 41/41) |
+| `/api/admin/conversions/[id]/reconcile` | `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase6.mjs` 41/41) |
+| `/api/admin/debts` | `GET` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC `401`/`403` tested in `5-security`; DB service `listDebts` tested in Phase 8.1; HTTP query happy-path unverified)* |
+| `/api/admin/debts/[id]/resolve` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC tested in `5-security`; service `resolveDebt` tested in Phase 8.1; HTTP happy-path unverified)* |
+| `/api/admin/payouts` | `GET` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `listPayouts` in `8-withdrawal-payout.mjs`; HTTP happy-path unverified)* |
+| `/api/admin/payouts/[id]/approve` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `approvePayout` in `8-withdrawal-payout.mjs`)* |
+| `/api/admin/payouts/[id]/complete` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `completePayout` in `8-withdrawal-payout.mjs`)* |
+| `/api/admin/payouts/[id]/reject` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `rejectPayout` in `8-withdrawal-payout.mjs`)* |
+| `/api/admin/notifications/test` | `POST` | `requireAdmin` | `IMPLEMENTED`, `NOT VERIFIED` *(no automated test script covers this HTTP route)* |
+
+---
+
+### Detailed Implemented Frontend-Facing Contracts
+
+#### 1. System
+
+##### `GET /api/health/db` — `IMPLEMENTED`, `TESTED` *(HTTP connectivity check)*
+- **Auth:** Public.
+- **200 Response:** `{ "success": true, "message": "Database connected successfully" }`
+- **500 Response:** `{ "success": false, "message": "Database connection failed" }`
+
+#### 2. Authentication (`/api/auth/*`)
+
+##### `POST /api/auth/register` — `IMPLEMENTED`, `TESTED` *(HTTP + Auth + DB; Phase 9.1 awaited welcome log locally `IN DEVELOPMENT`)*
+- **Auth:** Public. Hardcodes `role: "USER"`.
+- **Body (`registerSchema` `.strict()`):**
+  - `name`: string (trimmed, 2–80 chars)
+  - `email`: string (email, max 254, lowercased)
+  - `mobileNumber`: string (Indian 10-digit `[6-9]\d{9}`, optional `+91`/`91`/`0` + spaces/dashes; normalized `+91XXXXXXXXXX`)
+  - `password`: string (8–72 chars)
+- **201 Response:**
+  ```json
+  {
+    "success": true,
+    "status": 201,
+    "message": "Registration successful. Please check your email to verify your account.",
+    "requiresEmailVerification": true,
+    "user": { "id": "uuid", "authUserId": "uuid", "email": "...", "name": "...", "mobileNumber": "+91...", "role": "USER" }
+  }
+  ```
+- **Errors:** `400` (`errors` field map), `409` (email or mobile already exists), `500`.
+
+##### `POST /api/auth/login` — `IMPLEMENTED`, `TESTED`
+- **Auth:** Public (sets HttpOnly Supabase cookies).
+- **Body (`loginSchema` `.strict()`):** `{ email: string (<=254), password: string (1..72) }`.
+- **200 Response:** `{ success: true, status: 200, message: "Login successful", user: { id, authUserId, email, name, mobileNumber, role } }`
+- **Errors:** `400`, `401` (invalid credentials). Self-heals missing DB `User` or `Wallet` on login.
+
+##### `POST /api/auth/logout` — `IMPLEMENTED`, `TESTED`
+- **Auth:** Cookie session. **Body:** None.
+- **200 Response:** `{ success: true, status: 200, message: "Logged out successfully" }` (`500` on Supabase error).
+
+##### `GET /api/auth/me` — `IMPLEMENTED`, `TESTED`
+- **Auth:** `requireAuth()` (`401` if missing session or DB profile).
+- **200 Response:** `{ success: true, user: { id, authUserId, email, name, role, emailConfirmedAt } }`
+
+#### 3. Public Catalog & Click Redirects
+
+##### `GET /api/merchants` — `IMPLEMENTED`, `TESTED`
+- **Query (`merchantQuerySchema`):** `page` (`>=1`, default `1`), `limit` (`1..100`, default `20`), `search?` (`<=100`). Filters `isActive: true` only.
+- **200 Response:** `{ success: true, merchants: Merchant[], pagination: { page, limit, total, totalPages } }`
+
+##### `GET /api/merchants/[id]` — `IMPLEMENTED`, `TESTED`
+- **Path Param:** `id` (UUID or `slug`, only where `isActive: true`).
+- **200 Response:** `{ success: true, merchant: Merchant }` (`400` invalid id, `404` not found/inactive).
+
+##### `GET /api/deals` — `IMPLEMENTED`, `TESTED`
+- **Query (`dealQuerySchema`):** `page` (`1`), `limit` (`1..100`, default `20`), `search?` (`<=100`), `merchantId?`, `merchant?` (slug), `sortBy` (`createdAt | dealPrice | endDate`, default `createdAt`), `sortOrder` (`asc | desc`, default `desc`). Note: public `isActive` query param is ignored (always active + date-valid + active merchant).
+- **200 Response:** `{ success: true, deals: DealWithMerchant[], pagination }` (`originalPrice` & `dealPrice` serialize as Decimal strings or `null`).
+
+##### `GET /api/deals/[slug]` — `IMPLEMENTED`, `TESTED`
+- **Path Param:** `slug` (lowercased; `slug` lookup only, NOT UUID). Active & date-valid only.
+- **200 Response:** `{ success: true, deal: DealWithMerchant }` (`404` if inactive/expired/missing).
+
+##### `POST /api/deals/[slug]/click` — `IMPLEMENTED`, `TESTED`
+- **Auth:** Public (`getCurrentUser()` attaches `userId` when authenticated; `null` for guests).
+- **Path Param:** `slug` (accepts `Deal.slug` or UUID `Deal.id`).
+- **Rate Limit:** In-memory `60` req / `60s` per client IP (`429`; process-local limitation documented in `PROJECT_STATUS.md`).
+- **Body (`createClickBodySchema` `.strict()`, optional):** `{ source?: string (<=50, /^[a-zA-Z0-9_\-.:/ ]*$/) }`.
+- **201 Response:** `{ success: true, clickId: "clk_<48-hex>", redirectUrl: "/api/go/clk_..." }`
+- **Errors:** `400` (`DEAL_INACTIVE`, `MERCHANT_INACTIVE`, `DEAL_NOT_STARTED`, `DEAL_EXPIRED`, `INVALID_DESTINATION`), `404` (`DEAL_NOT_FOUND`), `429`.
+
+##### `GET /api/go/[clickId]` — `IMPLEMENTED`, `TESTED`
+- **Path Param:** `clickId` matching `/^clk_[a-zA-Z0-9_-]{20,64}$/`.
+- **Responses:**
+  - `307 Temporary Redirect` to SSRF-validated destination URL with `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate`, `Pragma: no-cache`, `Expires: 0`, `X-Content-Type-Options: nosniff`. Transitions `TRACKED -> REDIRECTED` (idempotent on repeat visits).
+  - `400` (`INVALID_CLICK_ID`, `INVALID_DESTINATION`), `404` (`CLICK_NOT_FOUND`), `410 Gone` (`OFFER_INELIGIBLE` if offer expired/disabled).
+
+##### `GET /api/coupons` — `IMPLEMENTED`, `TESTED`
+- **Query (`couponQuerySchema`):** `page`, `limit`, `search?`, `merchantId?`, `merchant?`, `discountType?` (`PERCENTAGE | FIXED`), `sortBy` (`createdAt | discountValue | endDate`), `sortOrder`. Active & date-valid only.
+- **200 Response:** `{ success: true, coupons: CouponWithMerchant[], pagination }`
+
+##### `GET /api/coupons/[id]` — `IMPLEMENTED`, `TESTED`
+- **Path Param:** `id` (matches `Coupon.id` or case-insensitive `Coupon.code`). Active & date-valid only.
+- **200 Response:** `{ success: true, coupon: CouponWithMerchant }` (`404` if missing/inactive/expired).
+
+#### 4. User Profile & Payout Details (`/api/users/*`)
+
+##### `GET /api/users/profile` — `IMPLEMENTED`, `TESTED`
+- **Auth:** `requireAuth()`.
+- **200 Response:** `{ success: true, profile: { id, email, name, mobileNumber, role, createdAt, updatedAt } }` (`404` if missing).
+
+##### `PATCH /api/users/profile` — `IMPLEMENTED`, `TESTED`
+- **Auth:** `requireAuth()`.
+- **Body (`updateProfileSchema` `.strict()`, non-empty object required):** `{ name?: string (2..80), mobileNumber?: string (Indian mobile -> +91XXXXXXXXXX) }`.
+- **200 Response:** `{ success: true, message: "Profile updated successfully", profile }`
+- **Errors:** `400` (empty body or Zod error), `404`, `409` (`mobileNumber` conflict).
+
+##### `GET /api/users/payout-details` — `IMPLEMENTED`, `TESTED`
+- **Auth:** `requireAuth()`.
+- **200 Response:** `{ success: true, payoutDetails: SanitizedPayoutDetails | null }`
+  - `SanitizedPayoutDetails`: `{ id, payoutMethod ("BANK"|"UPI"), accountHolderName, accountNumberMasked, accountNumberLast4, ifscCode, bankName, upiId (masked), upiIdMasked, status ("PENDING"|"VERIFIED"|"REJECTED"), createdAt, updatedAt }`.
+  - **Security:** Ciphertext and plaintext account/UPI are never exposed.
+
+##### `POST /api/users/payout-details` — `IMPLEMENTED`, `TESTED`
+- **Auth:** `requireAuth()`.
+- **Body (`payoutDetailsSchema` `.strict()`):**
+  - `payoutMethod`: `"BANK" | "UPI"`
+  - `BANK` requires: `accountHolderName` (2..100), `accountNumber` (9–18 digits), `ifscCode` (`/^[A-Z]{4}0[A-Z0-9]{6}$/`), optional `bankName` (<=100).
+  - `UPI` requires: `upiId` (`/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/`), optional `accountHolderName`.
+- **Rules:** AES-256-GCM encrypts account number & UPI ID; always resets `status = "PENDING"`; blocks (`409 ACTIVE_PAYOUT_BLOCKS_DETAILS_UPDATE`) while any withdrawal is `PENDING` or `PROCESSING`.
+- **200 Response:** `{ success: true, message: "Payout details saved successfully", payoutDetails: SanitizedPayoutDetails }`
+
+#### 5. Wallet, Withdrawals & Debt Disputes (`/api/wallet/*`)
+
+##### `GET /api/wallet` (`NOT VERIFIED` alias) & `GET /api/wallet/summary` (`TESTED`) — `IMPLEMENTED`
+- **Auth:** `requireAuth()`. (`app/api/wallet/route.ts` re-exports `GET` from `summary/route.ts`.)
+- **200 Response:**
+  ```json
+  {
+    "success": true,
+    "summary": {
+      "totalTracked": "0.00",
+      "pendingCashback": "0.00",
+      "approvedCashback": "0.00",
+      "confirmedCashback": "0.00",
+      "availableBalance": "0.00",
+      "heldBalance": "0.00",
+      "debtBalance": "0.00",
+      "totalPaidOut": "0.00",
+      "currency": "INR",
+      "recentTransactions": [
+        { "id": "uuid", "amount": "0.00", "type": "CREDIT", "category": "CASHBACK", "description": "...", "createdAt": "..." }
+      ]
+    }
+  }
+  ```
+- **Limits:** `recentTransactions` returns up to 20 newest rows only.
+
+##### `GET /api/wallet/withdrawals` — `IMPLEMENTED`, `PARTIALLY TESTED` *(service `listPayouts` tested; HTTP route not isolated in script)*
+- **Auth:** `requireAuth()` (always scoped to authenticated user's `profile.id`).
+- **Query (`payoutQuerySchema`):** `status?` (`PENDING|PROCESSING|PAID|FAILED|REJECTED`), `page` (`1`), `limit` (`1..100`, default `20`).
+- **200 Response:** `{ success: true, data: { payouts: PayoutListItem[], pagination: { total, page, limit, totalPages } } }`
+
+##### `POST /api/wallet/withdrawals` — `IMPLEMENTED`, `PARTIALLY TESTED` *(service & concurrency tested across 33 DB scenarios + Phase 8.1; HTTP wrapper not isolated in script)*
+- **Auth:** `requireAuth()`.
+- **Body (`withdrawalRequestSchema` `.strict()`):** `{ amount: number|string (250.00..1000000.00, <=2 decimals), payoutMethod?: "BANK"|"UPI", idempotencyKey: string (8..128 chars) }`.
+- **Guards:** Requires verified `PayoutDetails` (`status === "VERIFIED"`), `debtBalance === 0.00`, `availableBalance >= amount` under `SELECT FOR UPDATE`. Always sets `provider: "MANUAL"` and `status: "PENDING"`.
+- **Responses:** `201` `{ success: true, message: "Withdrawal request created successfully", data: PayoutWithTransactions }` | `200` (idempotent replay) | `400` (`PAYOUT_DETAILS_MISSING`, `PAYOUT_DETAILS_NOT_VERIFIED`, `PAYOUT_METHOD_MISMATCH`, `OUTSTANDING_DEBT_BLOCKS_WITHDRAWAL`, `INSUFFICIENT_BALANCE`) | `409` (`IDEMPOTENCY_KEY_COLLISION`, `IDEMPOTENCY_PAYLOAD_MISMATCH`).
+
+##### `POST /api/wallet/debts/[id]/dispute` — `IMPLEMENTED`, `NOT VERIFIED` *(mock debt freeze unit-tested in Part B; HTTP/DB route not verified by script)*
+- **Auth:** `requireAuth()` (checks `debt.userId === profile.id`).
+- **Path Param:** `id` (`CashbackDebt` UUID). **Body (`disputeDebtSchema`):** `{ reason: string (5..500 chars) }`.
+- **200 Response:** `{ success: true, message: "Debt <id> marked as DISPUTED and frozen from recovery", data: { id, status: "DISPUTED", remainingAmount, reason } }` (`400` on validation failure, unauthorized owner, missing debt, or non-`OPEN` status).
+
+#### 6. Admin Operations (`/api/admin/*`)
+
+> Every `/api/admin/*` route enforces `requireAdmin()` (`ADMIN` or `SUPER_ADMIN`), returning `401` if unauthenticated and `403` otherwise.
+
+| Method & Path | Status & Verification Scope | Request / Query | Response Shape |
+| --- | --- | --- | --- |
+| `GET /api/admin/check` | `IMPLEMENTED`, `TESTED` (`chaos`, `5-security`) | None | `200`: `{ success: true, message, user: { id, email, name, role } }` |
+| `POST /api/admin/notifications/test` | `IMPLEMENTED`, `NOT VERIFIED` *(no automated script; targets `ADMIN_ALERT_EMAILS` or own admin email only)* | None | `200`/`502`: `{ success, delivered, recipients, notificationLogId, providerMessageId, error }` |
+| `GET /api/admin/merchants` | `IMPLEMENTED`, `TESTED` | `page, limit, search, isActive, sortBy (name\|createdAt\|updatedAt), sortOrder` | `200`: `{ success: true, merchants, pagination }` |
+| `POST /api/admin/merchants` | `IMPLEMENTED`, `TESTED` | `createMerchantSchema` (`name, slug, description?, websiteUrl?, logoUrl?, isActive?`) | `201`: `{ success: true, message, merchant }` (`409` dup slug) |
+| `PATCH /api/admin/merchants/[id]` | `IMPLEMENTED`, `NOT VERIFIED` | `updateMerchantSchema` (non-empty) | `200`: `{ success: true, message, merchant }` (`404`, `409`) |
+| `DELETE /api/admin/merchants/[id]` | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`) | Soft-deactivate (`isActive = false`) | `200`: `{ success: true, message, merchant }` |
+| `GET /api/admin/deals` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `dealQuerySchema` (includes `isActive`) | `200`: `{ success: true, deals, pagination }` |
+| `POST /api/admin/deals` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `createDealSchema` | `201`: `{ success: true, message, deal }` (`404`, `409`) |
+| `GET /api/admin/deals/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | UUID `id` | `200`: `{ success: true, deal }` (`404`) |
+| `PATCH /api/admin/deals/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `updateDealSchema` (non-empty) | `200`: `{ success: true, message, deal }` |
+| `DELETE /api/admin/deals/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | Soft-deactivate (`isActive = false`) | `200`: `{ success: true, message, deal }` |
+| `GET /api/admin/coupons` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `couponQuerySchema` | `200`: `{ success: true, coupons, pagination }` |
+| `POST /api/admin/coupons` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `createCouponSchema` | `201`: `{ success: true, message, coupon }` (`404`, `409`) |
+| `GET /api/admin/coupons/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | UUID `id` | `200`: `{ success: true, coupon }` (`404`) |
+| `PATCH /api/admin/coupons/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | `updateCouponSchema` (non-empty) | `200`: `{ success: true, message, coupon }` |
+| `DELETE /api/admin/coupons/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase4`) | Soft-deactivate (`isActive = false`) | `200`: `{ success: true, message, coupon }` |
+| `GET /api/admin/campaigns` | `IMPLEMENTED`, `TESTED` (`test-phase7`) | `campaignQuerySchema` | `200`: `{ success: true, campaigns, pagination }` |
+| `POST /api/admin/campaigns` | `IMPLEMENTED`, `TESTED` (`test-phase7`) | `createCampaignSchema` | `201`: `{ success: true, message, campaign }` |
+| `GET /api/admin/campaigns/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase7`) | UUID `id` | `200`: `{ success: true, campaign }` (`404`) |
+| `PATCH /api/admin/campaigns/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase7`) | `updateCampaignSchema` (non-empty) | `200`: `{ success: true, message, campaign }` |
+| `DELETE /api/admin/campaigns/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase7`) | Soft-deactivate if conversions > 0, else delete | `200`: `{ success: true, deleted, deactivated, message }` |
+| `GET /api/admin/affiliate-clicks` | `IMPLEMENTED`, `TESTED` (`test-phase5`) | `adminClicksQuerySchema` | `200`: `{ success: true, clicks, pagination }` |
+| `GET /api/admin/affiliate-clicks/summary` | `IMPLEMENTED`, `TESTED` (`test-phase5`) | `adminClicksSummaryQuerySchema` | `200`: `{ success: true, summary: { totalClicks, redirectedClicks, failedClicks, trackedClicks, clicksByMerchant, clicksByDeal, dailyClicks } }` |
+| `GET /api/admin/conversions` | `IMPLEMENTED`, `TESTED` (`test-phase6`) | `AdminConversionsQuerySchema` *(omits `NEEDS_CAMPAIGN_RULE`)* | `200`: `{ success: true, conversions, pagination }` (amounts `.toFixed(2)`) |
+| `GET /api/admin/conversions/summary` | `IMPLEMENTED`, `TESTED` (`test-phase6`) | `AdminConversionsSummaryQuerySchema` | `200`: `{ success: true, summary: { totalConversions, statusCounts, totals, byProvider } }` |
+| `GET /api/admin/conversions/[id]` | `IMPLEMENTED`, `TESTED` (`test-phase6`) | Path `id` | `200`: `{ success: true, conversion }` |
+| `POST /api/admin/conversions/[id]/reconcile` | `IMPLEMENTED`, `TESTED` (`test-phase6`) | `ReconcileConversionSchema` | `200`: `{ success: true, message, conversion }` |
+| `GET /api/admin/debts` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service Phase 8.1)* | `listDebtsQuerySchema` | `200`: `{ success: true, data: { debts, pagination } }` |
+| `POST /api/admin/debts/[id]/resolve` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service Phase 8.1)* | `{ action: "WRITE_OFF"\|"UNFREEZE"\|"RECOVER_MANUAL", notes? }` | `200`: `{ success: true, message, data: { id, status, remainingAmount, writtenOffAmount?/recoveredAmount?, resolvedByAdminId, resolvedAt } }` |
+| `GET /api/admin/payouts` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `payoutQuerySchema` | `200`: `{ success: true, data: { payouts, pagination } }` |
+| `POST /api/admin/payouts/[id]/approve` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | Optional `{}` | `200`: `{ success: true, message, data: Payout }` (`403 SELF_ACTION_FORBIDDEN`) |
+| `POST /api/admin/payouts/[id]/complete` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `{ providerReference (3..128) }` | `200`: `{ success: true, message, data: Payout }` (`403 SELF_ACTION_FORBIDDEN`) |
+| `POST /api/admin/payouts/[id]/reject` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `{ reason (3..500) }` | `200`: `{ success: true, message, data: Payout }` + atomic `PAYOUT_REFUND` |
+
+---
+
+## Part II: `INTERNAL ONLY` Backend Operations (`7` Route Files — Never Call From Frontend)
+
+| Method & Path | Status & Verification Scope | Auth / Gate | Purpose & Constraints |
+| --- | --- | --- | --- |
+| `GET, POST /api/cron/hold-release` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(auth checked in `5-security`, service tested in Phase 8.1; Phase 9.1 `CASHBACK_HOLD_RELEASED` dispatch is `IN DEVELOPMENT` locally)* | `Authorization: Bearer <CRON_SECRET>` (`500` if unset, `401` invalid) | Releases matured `heldBalance` -> `availableBalance` (`0 2 * * *` UTC). |
+| `GET, POST /api/cron/flipkart-reports` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(auth tested in `test-phase6`/`5-security`; live Flipkart polling disabled unless `FLIPKART_POLLING_ENABLED === "true"`)* | `Bearer <CRON_SECRET>` + `FLIPKART_POLLING_ENABLED` | Polls Flipkart Affiliate Reports API (`0 3 * * *` UTC). Flipkart has no webhooks. |
+| `GET, POST /api/cron/retry-notifications` | `INTERNAL ONLY`, `IN DEVELOPMENT`, `TESTED` (`test-phase9-notifications.mjs` `8/8`) | `Bearer <CRON_SECRET>` | **Local Phase 9.1 (not yet deployed to Vercel):** retries transient `FAILED` notifications (`FOR UPDATE SKIP LOCKED`, max 5 attempts -> `PERMANENT_FAILURE`, `0 4 * * *` UTC). |
+| `GET, POST /api/webhooks/generic` | `INTERNAL ONLY`, `IMPLEMENTED`, `TESTED` (`test-phase6`, `test-phase7`, `test-conversion-validation`) | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + HMAC-SHA256 / token vs `GENERIC_WEBHOOK_SECRET` | Ingests generic postbacks (`503 PROVIDER_DISABLED` when kill-switched off; `413` > 1MB). |
+| `GET, POST /api/webhooks/admitad` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(`test-phase6` / `test-conversion-validation`; disabled by default in kill-switch pending AM confirmation)* | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + static `?secret`/`?token` vs `ADMITAD_POSTBACK_SECRET` | Ingests Admitad postbacks. |
+| `GET, POST /api/webhooks/cuelinks` | `INTERNAL ONLY`, `IMPLEMENTED`, `TESTED` (`test-phase6`, `comprehensive-security-audit`, `test-conversion-validation`) | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + static `?secret`/`?token` vs `CUELINKS_POSTBACK_SECRET` | Ingests Cuelinks postbacks (`503` when disabled). |
+| `POST /api/webhooks/payouts/[provider]` | `INTERNAL ONLY`, `IMPLEMENTED` (stub), `PARTIALLY TESTED` *(signature + callback service tested in `8-withdrawal-payout.mjs`; HTTP route unverified)* | `x-webhook-signature` (HMAC-SHA256) + optional `x-webhook-timestamp` (±300s) vs `PAYOUT_WEBHOOK_SECRET` | Stub allowing `CASHFREE` & `RAZORPAYX` callbacks only (`MANUAL` rejected `403`). Outbound transfer SDKs are `NOT IMPLEMENTED` / `PLANNED`. |
+
+> **Important Note on Unbuilt Affiliate Webhook Routes:** Despite `AffiliateProvider` enum containing `FLIPKART` and `EARNKARO`, there are **`NOT IMPLEMENTED`** webhook routes at `/api/webhooks/flipkart` (Flipkart uses scheduled polling instead) and `/api/webhooks/earnkaro`.
+
+---
+
+## Part III: Planned / Missing Frontend-Needed APIs (`NOT IMPLEMENTED` / `PROPOSED`)
+
+Do **not** build frontend integration code assuming these paths are final or available. Full draft specifications (explicitly marked `PROPOSED`, requiring backend owner approval) are documented separately in [FRONTEND_INTEGRATION_GAPS.md](./FRONTEND_INTEGRATION_GAPS.md):
+- Admin Payout Details KYC Verification (`GET /api/admin/payout-details`, `POST .../verify`, `POST .../reject`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- User Cashbacks List (`GET /api/cashbacks`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- User Debts List (`GET /api/wallet/debts`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Paginated Wallet Transactions (`GET /api/wallet/transactions`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Single User Withdrawal Detail (`GET /api/wallet/withdrawals/[id]`) & Single Admin Payout Detail (`GET /api/admin/payouts/[id]`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Password Reset, Verification Email Resend & Auth Callback — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Public Active Cashback Rate Preview & Coupon Tracking — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Admin Notification Logs Viewer & `PERMANENT_FAILURE` Requeue — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Outbound Automated Payout SDKs (`CASHFREE` / `RAZORPAYX`) & SMS Notifications — `PLANNED` / `NOT IMPLEMENTED`
