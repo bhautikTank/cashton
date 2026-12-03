@@ -15,6 +15,11 @@ import {
   maskUpiId,
 } from "../../src/lib/security/encryption.ts";
 
+if (!process.env.PAYOUT_ENCRYPTION_KEY) {
+  process.env.PAYOUT_ENCRYPTION_KEY =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+}
+
 export async function runUnitLogicTests() {
   console.log("\n================================================================================");
   console.log("   DISCIPLINE 1: UNIT & PURE LOGIC TESTING");
@@ -107,21 +112,26 @@ export async function runUnitLogicTests() {
     assert.strictEqual(decrypted, plain);
   });
 
-  test("Encryption payload has exact format: 32 hex chars IV : 32 hex chars authTag : hex ciphertext", () => {
+  test("Encryption payload has exact format: version : 32 hex IV : 32 hex authTag : hex ciphertext", () => {
     const cipher = encryptSensitive("test-payout");
     const parts = cipher.split(":");
-    assert.strictEqual(parts.length, 3);
-    assert.strictEqual(parts[0].length, 32); // 16 bytes = 32 hex chars IV
-    assert.strictEqual(parts[1].length, 32); // 16 bytes = 32 hex chars AuthTag
-    assert.strictEqual(parts[2].length > 0, true);
+    assert.strictEqual(parts.length, 4);
+    assert.match(parts[0], /^v\d+$/);
+    assert.strictEqual(parts[1].length, 32); // 16 bytes = 32 hex chars IV
+    assert.strictEqual(parts[2].length, 32); // 16 bytes = 32 hex chars AuthTag
+    assert.strictEqual(parts[3].length > 0, true);
+
+    // Legacy 3-part unprefixed v1 ciphertext must still decrypt seamlessly
+    const legacy3Part = `${parts[1]}:${parts[2]}:${parts[3]}`;
+    assert.strictEqual(decryptSensitive(legacy3Part), "test-payout");
   });
 
   test("Tampered authTag fails decryption with authentication error (AEAD integrity)", () => {
     const cipher = encryptSensitive("confidential-account");
     const parts = cipher.split(":");
     // Flip characters in auth tag
-    const tamperedTag = parts[1].replace(/^[0-9a-f]/i, (c) => (c === "a" ? "b" : "a"));
-    const tamperedCipher = `${parts[0]}:${tamperedTag}:${parts[2]}`;
+    const tamperedTag = parts[2].replace(/^[0-9a-f]/i, (c) => (c === "a" ? "b" : "a"));
+    const tamperedCipher = `${parts[0]}:${parts[1]}:${tamperedTag}:${parts[3]}`;
 
     assert.throws(() => decryptSensitive(tamperedCipher), /unable to authenticate data|bad decrypt/i);
   });
@@ -130,8 +140,8 @@ export async function runUnitLogicTests() {
     const cipher = encryptSensitive("confidential-account");
     const parts = cipher.split(":");
     // Flip characters in ciphertext
-    const tamperedBody = parts[2].replace(/^[0-9a-f]/i, (c) => (c === "0" ? "1" : "0"));
-    const tamperedCipher = `${parts[0]}:${parts[1]}:${tamperedBody}`;
+    const tamperedBody = parts[3].replace(/^[0-9a-f]/i, (c) => (c === "0" ? "1" : "0"));
+    const tamperedCipher = `${parts[0]}:${parts[1]}:${parts[2]}:${tamperedBody}`;
 
     assert.throws(() => decryptSensitive(tamperedCipher), /unable to authenticate data|bad decrypt/i);
   });
@@ -139,8 +149,8 @@ export async function runUnitLogicTests() {
   test("Tampered IV fails decryption with authentication error", () => {
     const cipher = encryptSensitive("confidential-account");
     const parts = cipher.split(":");
-    const tamperedIv = parts[0].replace(/^[0-9a-f]/i, (c) => (c === "f" ? "e" : "f"));
-    const tamperedCipher = `${tamperedIv}:${parts[1]}:${parts[2]}`;
+    const tamperedIv = parts[1].replace(/^[0-9a-f]/i, (c) => (c === "f" ? "e" : "f"));
+    const tamperedCipher = `${parts[0]}:${tamperedIv}:${parts[2]}:${parts[3]}`;
 
     assert.throws(() => decryptSensitive(tamperedCipher), /unable to authenticate data|bad decrypt/i);
   });

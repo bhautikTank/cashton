@@ -3,9 +3,9 @@
 > **PRE-INTEGRATION PREPARATION ONLY — DO NOT INTEGRATE YET**  
 > This document describes the backend APIs currently present in the CashTon repository (`cashton/app/api/**`) for frontend architecture study and planning. **This is NOT an approval to begin frontend-backend integration.** Several endpoints are `PARTIALLY TESTED`, `NOT VERIFIED`, `IN DEVELOPMENT`, or `INTERNAL ONLY`, and remaining backend phases, security audits, and owner sign-off must finish before integration starts.
 
-**Repository Source Verified:** `cashton/app/api/**/route.ts`, `cashton/src/lib/validations/*.ts`, `cashton/src/modules/**`  
+**Repository Source Verified:** `cashton/app/api/**/route.ts`, `cashton/src/lib/validations/*.ts`, `cashton/src/modules/**`, `cashton/src/lib/auth/rbac.ts`  
 **Deployed Production Snapshot (`main` `89b79a5`):** `https://cashton.vercel.app`  
-**Local Uncommitted Changes Present (`IN DEVELOPMENT`):** Phase 9.1 (`retry-notifications` cron & `CASHBACK_HOLD_RELEASED` emails)  
+**Local Uncommitted Changes Present (`IN DEVELOPMENT`, pending commit/push/deploy approval):** Phase 9.1 (`retry-notifications` cron & `CASHBACK_HOLD_RELEASED` emails) + Phase 13 Bank-Transfer-Only Payout Redesign & Security Audit Remediation (`AUD-01`–`AUD-12`; `18` migrations applied to production Postgres, `test-payout-redesign.mjs` `11/11` & `8-withdrawal-payout.mjs` `33/33` verified)  
 **Auth Transport:** HttpOnly Supabase SSR cookies (`@supabase/ssr`, refreshed by `cashton/proxy.ts`)
 
 ---
@@ -28,7 +28,7 @@ Every endpoint in this reference uses the standardized status labels below:
 
 ---
 
-## Part I: Implemented Frontend-Facing APIs (`41` Route Files)
+## Part I: Implemented Frontend-Facing & Admin APIs (`50` Route Files)
 
 ### Quick Overview Table
 
@@ -40,10 +40,10 @@ Every endpoint in this reference uses the standardized status labels below:
 | `/api/auth/logout` | `POST` | Cookie | `IMPLEMENTED`, `TESTED` (`comprehensive-security-audit.mjs`) |
 | `/api/auth/me` | `GET` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `comprehensive-security-audit`, `2-integration-contracts`) |
 | `/api/users/profile` | `GET`, `PATCH` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `5-security`, `7-chaos`) |
-| `/api/users/payout-details` | `GET`, `POST` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `5-security`, `chaos-security-tester`) |
+| `/api/users/payout-details` | `GET`, `POST`, `PATCH` | `requireAuth` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service logic, BANK+PAN, `400 LEGACY_UPI_DISABLED`, blind-index duplicate `409`, cooldown verified in `test-payout-redesign.mjs` 11/11 & `8-withdrawal-payout.mjs` 33/33; HTTP route wrapper updated locally & unisolated post-redesign)* |
 | `/api/wallet` | `GET` | `requireAuth` | `IMPLEMENTED`, `NOT VERIFIED` *(delegates directly to `/api/wallet/summary` handler; alias itself not HTTP-tested)* |
-| `/api/wallet/summary` | `GET` | `requireAuth` | `IMPLEMENTED`, `TESTED` (`test-runner`, `2-integration-contracts`, `chaos-security-tester`, `comprehensive-security-audit`) |
-| `/api/wallet/withdrawals` | `GET`, `POST` | `requireAuth` | `IMPLEMENTED`, `PARTIALLY TESTED` *(service `createWithdrawalRequest`/`listPayouts` & schema tested in 33 DB scenarios via `8-withdrawal-payout.mjs` + Phase 8.1 E2E; standalone HTTP route wrapper not isolated in script)* |
+| `/api/wallet/summary` | `GET` | `requireAuth` | `IMPLEMENTED`, `PARTIALLY TESTED` *(`totalPaidOut` updated locally for `PAID \| CONFIRMED` payouts; legacy route tested in `test-runner`, `2-integration-contracts`)* |
+| `/api/wallet/withdrawals` | `GET`, `POST` | `requireAuth` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(`createWithdrawalRequest`/`listPayouts` & bank-only/PAN/cooldown/concurrency tested in `8-withdrawal-payout.mjs` 33/33 + `test-payout-redesign.mjs` 11/11; standalone HTTP route wrapper unisolated)* |
 | `/api/wallet/debts/[id]/dispute` | `POST` | `requireAuth` | `IMPLEMENTED`, `NOT VERIFIED` *(mock debt freeze logic tested in `test-part-b-wallet-debt.mjs`; live DB/HTTP `/dispute` route has no automated HTTP test)* |
 | `/api/merchants` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`chaos-security-tester`, `comprehensive-security-audit`) |
 | `/api/merchants/[id]` | `GET` | Public | `IMPLEMENTED`, `TESTED` (`chaos-security-tester.mjs`) |
@@ -70,11 +70,20 @@ Every endpoint in this reference uses the standardized status labels below:
 | `/api/admin/conversions/[id]/reconcile` | `POST` | `requireAdmin` | `IMPLEMENTED`, `TESTED` (`test-phase6.mjs` 41/41) |
 | `/api/admin/debts` | `GET` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC `401`/`403` tested in `5-security`; DB service `listDebts` tested in Phase 8.1; HTTP query happy-path unverified)* |
 | `/api/admin/debts/[id]/resolve` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC tested in `5-security`; service `resolveDebt` tested in Phase 8.1; HTTP happy-path unverified)* |
-| `/api/admin/payouts` | `GET` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `listPayouts` in `8-withdrawal-payout.mjs`; HTTP happy-path unverified)* |
-| `/api/admin/payouts/[id]/approve` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `approvePayout` in `8-withdrawal-payout.mjs`)* |
-| `/api/admin/payouts/[id]/complete` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `completePayout` in `8-withdrawal-payout.mjs`)* |
-| `/api/admin/payouts/[id]/reject` | `POST` | `requireAdmin` | `IMPLEMENTED`, `PARTIALLY TESTED` *(HTTP RBAC in `5-security`; service `rejectPayout` in `8-withdrawal-payout.mjs`)* |
-| `/api/admin/notifications/test` | `POST` | `requireAdmin` | `IMPLEMENTED`, `NOT VERIFIED` *(no automated test script covers this HTTP route)* |
+| `/api/admin/payout-details` | `GET` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `listPayoutDetailsForAdmin` tested in `test-payout-redesign.mjs`; HTTP wrapper unisolated)* |
+| `/api/admin/payout-details/[id]/verify` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `verifyPayoutDetails` + self-action/UPI guard tested in `test-payout-redesign.mjs`; HTTP wrapper unisolated)* |
+| `/api/admin/payout-details/[id]/reject` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `rejectPayoutDetails` tested in `test-payout-redesign.mjs`; HTTP wrapper unisolated)* |
+| `/api/admin/payouts` | `GET` | `requirePayoutOps` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(`ADMIN \| FINANCE \| SUPER_ADMIN`; service `listPayouts` in `test-payout-redesign.mjs`/`8-withdrawal`; HTTP RBAC unverified for `FINANCE`)* |
+| `/api/admin/payouts/[id]` | `GET` | `requirePayoutOps` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `getPayoutById` tested; HTTP wrapper unisolated)* |
+| `/api/admin/payouts/[id]/start-verification` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `startPayoutVerification` tested; HTTP wrapper unisolated)* |
+| `/api/admin/payouts/[id]/verify` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `verifyPayout` tested; HTTP wrapper unisolated)* |
+| `/api/admin/payouts/[id]/approve` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `approvePayout` + cooldown check tested in `8-withdrawal` & `test-payout-redesign.mjs`; HTTP wrapper unisolated)* |
+| `/api/admin/payouts/export` | `POST` | `requirePayoutOps` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(CSV formula neutralization, `PayoutExportLog`, `409 REEXPORT_CONFIRMATION_REQUIRED` tested via `exportApprovedPayoutsCsv`; HTTP route unisolated)* |
+| `/api/admin/payouts/[id]/confirm` | `POST` | `requireFinanceChecker` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(`FINANCE \| SUPER_ADMIN`; 2-actor maker-checker & unique UTR tested in `test-payout-redesign.mjs` & `8-withdrawal`; HTTP route unisolated)* |
+| `/api/admin/payouts/[id]/complete` | `POST` | `requireFinanceChecker` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(legacy alias enforcing 2-actor maker-checker & unique UTR; HTTP route unisolated)* |
+| `/api/admin/payouts/[id]/fail` | `POST` | `requireFinanceChecker` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `failPayout` + 2-actor check + idempotent `PAYOUT_REFUND` tested; HTTP route unisolated)* |
+| `/api/admin/payouts/[id]/reject` | `POST` | `requireAdmin` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(`ADMIN \| SUPER_ADMIN` only — `FINANCE` forbidden `403`; service `rejectPayout` + `PAYOUT_REFUND` tested in `8-withdrawal`; HTTP route unisolated)* |
+| `/api/admin/notifications/test` | `POST` | `requireAdmin` | `IMPLEMENTED`, `NOT VERIFIED` *(verified manually via live Resend deploy pre-redesign; no automated HTTP script)* |
 
 ---
 
@@ -174,24 +183,24 @@ Every endpoint in this reference uses the standardized status labels below:
 - **200 Response:** `{ success: true, message: "Profile updated successfully", profile }`
 - **Errors:** `400` (empty body or Zod error), `404`, `409` (`mobileNumber` conflict).
 
-##### `GET /api/users/payout-details` — `IMPLEMENTED`, `TESTED`
+##### `GET /api/users/payout-details` — `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service & blind-index masking tested in `test-payout-redesign.mjs` 11/11; HTTP wrapper unisolated)*
 - **Auth:** `requireAuth()`.
 - **200 Response:** `{ success: true, payoutDetails: SanitizedPayoutDetails | null }`
-  - `SanitizedPayoutDetails`: `{ id, payoutMethod ("BANK"|"UPI"), accountHolderName, accountNumberMasked, accountNumberLast4, ifscCode, bankName, upiId (masked), upiIdMasked, status ("PENDING"|"VERIFIED"|"REJECTED"), createdAt, updatedAt }`.
-  - **Security:** Ciphertext and plaintext account/UPI are never exposed.
+  - `SanitizedPayoutDetails`: `{ id, userId?, payoutMethod ("BANK"|"UPI"), accountHolderName, accountNumberMasked, accountNumberLast4, ifscCode, bankName, panMasked, panLast4, upiId (masked), upiIdMasked, status ("PENDING"|"VERIFIED"|"REJECTED"), rejectionReasonCode, rejectionReasonDetails, verifiedByAdminId, verifiedAt, bankDetailsUpdatedAt, createdAt, updatedAt }`.
+  - **Security:** Ciphertext (`encryptedAccountNumber`, `encryptedPan`, `upiId`) and blind hashes (`bankAccountHash`, `panHash`) are never exposed.
 
-##### `POST /api/users/payout-details` — `IMPLEMENTED`, `TESTED`
+##### `POST /api/users/payout-details` (and `PATCH /api/users/payout-details` alias) — `IN DEVELOPMENT`, `PARTIALLY TESTED`
 - **Auth:** `requireAuth()`.
 - **Body (`payoutDetailsSchema` `.strict()`):**
-  - `payoutMethod`: `"BANK" | "UPI"`
-  - `BANK` requires: `accountHolderName` (2..100), `accountNumber` (9–18 digits), `ifscCode` (`/^[A-Z]{4}0[A-Z0-9]{6}$/`), optional `bankName` (<=100).
-  - `UPI` requires: `upiId` (`/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/`), optional `accountHolderName`.
-- **Rules:** AES-256-GCM encrypts account number & UPI ID; always resets `status = "PENDING"`; blocks (`409 ACTIVE_PAYOUT_BLOCKS_DETAILS_UPDATE`) while any withdrawal is `PENDING` or `PROCESSING`.
+  - `payoutMethod`: `"BANK" | "UPI"` (defaults to `"BANK"`; `"UPI"` is **rejected** with `400 LEGACY_UPI_DISABLED` unless `ENABLE_LEGACY_UPI_PAYOUTS="true"`).
+  - `BANK` requires: `accountHolderName` (2..100), `accountNumber` (9–18 digits), `ifscCode` (`/^[A-Z]{4}0[A-Z0-9]{6}$/`), `pan` (`panSchema`: `/^[A-Z]{5}\d{4}[A-Z]$/` with 4th character `'P'` for individual PAN), optional `bankName` (<=100).
+  - `UPI` *(deprecated, disabled by default)*: `upiId` (`/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/`), optional `accountHolderName`.
+- **Rules:** AES-256-GCM encrypts account number & PAN (`v1`/`v2` versioned); computes HMAC-SHA256 blind indexes (`panHash`, Option-A `bankAccountHash` on 4-char IFSC bank code + account number) blocking cross-user duplicates (`409 DUPLICATE_ACCOUNT`); resets `status = "PENDING"`, clears prior verification/rejection metadata, updates `bankDetailsUpdatedAt` (starts 24h cooldown); blocks (`409 ACTIVE_PAYOUT_BLOCKS_DETAILS_UPDATE`) while any withdrawal is `PENDING`, `PROCESSING`, `PENDING_VERIFICATION`, `UNDER_VERIFICATION`, `VERIFIED`, or `APPROVED`.
 - **200 Response:** `{ success: true, message: "Payout details saved successfully", payoutDetails: SanitizedPayoutDetails }`
 
 #### 5. Wallet, Withdrawals & Debt Disputes (`/api/wallet/*`)
 
-##### `GET /api/wallet` (`NOT VERIFIED` alias) & `GET /api/wallet/summary` (`TESTED`) — `IMPLEMENTED`
+##### `GET /api/wallet` (`NOT VERIFIED` alias) & `GET /api/wallet/summary` (`PARTIALLY TESTED`) — `IMPLEMENTED`
 - **Auth:** `requireAuth()`. (`app/api/wallet/route.ts` re-exports `GET` from `summary/route.ts`.)
 - **200 Response:**
   ```json
@@ -213,18 +222,18 @@ Every endpoint in this reference uses the standardized status labels below:
     }
   }
   ```
-- **Limits:** `recentTransactions` returns up to 20 newest rows only.
+- **Notes:** `totalPaidOut` sums payouts in terminal `"PAID"` or `"CONFIRMED"` state (plus unlinked legacy `PAYOUT` debits). `recentTransactions` returns up to 20 newest rows only.
 
-##### `GET /api/wallet/withdrawals` — `IMPLEMENTED`, `PARTIALLY TESTED` *(service `listPayouts` tested; HTTP route not isolated in script)*
+##### `GET /api/wallet/withdrawals` — `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `listPayouts` tested in `8-withdrawal-payout.mjs` & `test-payout-redesign.mjs`; HTTP route not isolated)*
 - **Auth:** `requireAuth()` (always scoped to authenticated user's `profile.id`).
-- **Query (`payoutQuerySchema`):** `status?` (`PENDING|PROCESSING|PAID|FAILED|REJECTED`), `page` (`1`), `limit` (`1..100`, default `20`).
-- **200 Response:** `{ success: true, data: { payouts: PayoutListItem[], pagination: { total, page, limit, totalPages } } }`
+- **Query (`payoutQuerySchema`):** `status?` (`PENDING|PROCESSING|PAID|FAILED|REJECTED|PENDING_VERIFICATION|UNDER_VERIFICATION|VERIFIED|APPROVED|CONFIRMED`), `page` (`1`), `limit` (`1..100`, default `20`).
+- **200 Response:** `{ success: true, data: { payouts: SanitizedPayoutRecord[], pagination: { total, page, limit, totalPages } } }` (`amount` formatted `.toFixed(2)`, includes `panMasked`, `panLast4`, `utr`, audit timestamps).
 
-##### `POST /api/wallet/withdrawals` — `IMPLEMENTED`, `PARTIALLY TESTED` *(service & concurrency tested across 33 DB scenarios + Phase 8.1; HTTP wrapper not isolated in script)*
+##### `POST /api/wallet/withdrawals` — `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service & concurrency tested across 33 DB scenarios + `test-payout-redesign.mjs` 11/11; HTTP wrapper not isolated)*
 - **Auth:** `requireAuth()`.
 - **Body (`withdrawalRequestSchema` `.strict()`):** `{ amount: number|string (250.00..1000000.00, <=2 decimals), payoutMethod?: "BANK"|"UPI", idempotencyKey: string (8..128 chars) }`.
-- **Guards:** Requires verified `PayoutDetails` (`status === "VERIFIED"`), `debtBalance === 0.00`, `availableBalance >= amount` under `SELECT FOR UPDATE`. Always sets `provider: "MANUAL"` and `status: "PENDING"`.
-- **Responses:** `201` `{ success: true, message: "Withdrawal request created successfully", data: PayoutWithTransactions }` | `200` (idempotent replay) | `400` (`PAYOUT_DETAILS_MISSING`, `PAYOUT_DETAILS_NOT_VERIFIED`, `PAYOUT_METHOD_MISMATCH`, `OUTSTANDING_DEBT_BLOCKS_WITHDRAWAL`, `INSUFFICIENT_BALANCE`) | `409` (`IDEMPOTENCY_KEY_COLLISION`, `IDEMPOTENCY_PAYLOAD_MISMATCH`).
+- **Guards:** Rejects `"UPI"` (`400 LEGACY_UPI_DISABLED`) when legacy UPI flag is off; requires complete user `name`+`email`+`mobileNumber` (`400 PROFILE_INCOMPLETE`), verified bank+PAN `PayoutDetails` (`400 PAYOUT_DETAILS_MISSING` / `PAYOUT_DETAILS_NOT_VERIFIED` / `PAYOUT_DETAILS_INCOMPLETE`), elapsed bank-update cooldown (`409 COOLDOWN_ACTIVE`), `debtBalance === 0.00` (`400 OUTSTANDING_DEBT_BLOCKS_WITHDRAWAL`), and `availableBalance >= amount` (`400 INSUFFICIENT_BALANCE`) under `SELECT FOR UPDATE`. Always sets `provider: "MANUAL"` and initial `status: "PENDING_VERIFICATION"`.
+- **Responses:** `201` `{ success: true, message: "Withdrawal request created successfully", data: PayoutWithTransactions }` | `200` (idempotent replay) | `400` (`LEGACY_UPI_DISABLED`, `PROFILE_INCOMPLETE`, `PAYOUT_DETAILS_MISSING`, `PAYOUT_DETAILS_NOT_VERIFIED`, `PAYOUT_DETAILS_INCOMPLETE`, `PAYOUT_METHOD_MISMATCH`, `OUTSTANDING_DEBT_BLOCKS_WITHDRAWAL`, `INSUFFICIENT_BALANCE`, `BELOW_MINIMUM_THRESHOLD`, `EXCEEDS_MAXIMUM_THRESHOLD`) | `409` (`COOLDOWN_ACTIVE`, `IDEMPOTENCY_KEY_COLLISION`, `IDEMPOTENCY_PAYLOAD_MISMATCH`).
 
 ##### `POST /api/wallet/debts/[id]/dispute` — `IMPLEMENTED`, `NOT VERIFIED` *(mock debt freeze unit-tested in Part B; HTTP/DB route not verified by script)*
 - **Auth:** `requireAuth()` (checks `debt.userId === profile.id`).
@@ -233,12 +242,12 @@ Every endpoint in this reference uses the standardized status labels below:
 
 #### 6. Admin Operations (`/api/admin/*`)
 
-> Every `/api/admin/*` route enforces `requireAdmin()` (`ADMIN` or `SUPER_ADMIN`), returning `401` if unauthenticated and `403` otherwise.
+> Admin routes enforce role-based guards: `requireAdmin()` (`ADMIN \| SUPER_ADMIN`), `requireFinanceChecker()` (`FINANCE \| SUPER_ADMIN`), or `requirePayoutOps()` (`ADMIN \| FINANCE \| SUPER_ADMIN`), returning `401` if unauthenticated and `403` otherwise.
 
 | Method & Path | Status & Verification Scope | Request / Query | Response Shape |
 | --- | --- | --- | --- |
-| `GET /api/admin/check` | `IMPLEMENTED`, `TESTED` (`chaos`, `5-security`) | None | `200`: `{ success: true, message, user: { id, email, name, role } }` |
-| `POST /api/admin/notifications/test` | `IMPLEMENTED`, `NOT VERIFIED` *(no automated script; targets `ADMIN_ALERT_EMAILS` or own admin email only)* | None | `200`/`502`: `{ success, delivered, recipients, notificationLogId, providerMessageId, error }` |
+| `GET /api/admin/check` | `IMPLEMENTED`, `TESTED` (`chaos`, `5-security`) | None (`requireAdmin`) | `200`: `{ success: true, message, user: { id, email, name, role } }` |
+| `POST /api/admin/notifications/test` | `IMPLEMENTED`, `NOT VERIFIED` *(manually verified on Resend pre-redesign; no automated script)* | None (`requireAdmin`) | `200`/`502`: `{ success, delivered, recipients, notificationLogId, providerMessageId, error }` |
 | `GET /api/admin/merchants` | `IMPLEMENTED`, `TESTED` | `page, limit, search, isActive, sortBy (name\|createdAt\|updatedAt), sortOrder` | `200`: `{ success: true, merchants, pagination }` |
 | `POST /api/admin/merchants` | `IMPLEMENTED`, `TESTED` | `createMerchantSchema` (`name, slug, description?, websiteUrl?, logoUrl?, isActive?`) | `201`: `{ success: true, message, merchant }` (`409` dup slug) |
 | `PATCH /api/admin/merchants/[id]` | `IMPLEMENTED`, `NOT VERIFIED` | `updateMerchantSchema` (non-empty) | `200`: `{ success: true, message, merchant }` (`404`, `409`) |
@@ -266,20 +275,30 @@ Every endpoint in this reference uses the standardized status labels below:
 | `POST /api/admin/conversions/[id]/reconcile` | `IMPLEMENTED`, `TESTED` (`test-phase6`) | `ReconcileConversionSchema` | `200`: `{ success: true, message, conversion }` |
 | `GET /api/admin/debts` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service Phase 8.1)* | `listDebtsQuerySchema` | `200`: `{ success: true, data: { debts, pagination } }` |
 | `POST /api/admin/debts/[id]/resolve` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service Phase 8.1)* | `{ action: "WRITE_OFF"\|"UNFREEZE"\|"RECOVER_MANUAL", notes? }` | `200`: `{ success: true, message, data: { id, status, remainingAmount, writtenOffAmount?/recoveredAmount?, resolvedByAdminId, resolvedAt } }` |
-| `GET /api/admin/payouts` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `payoutQuerySchema` | `200`: `{ success: true, data: { payouts, pagination } }` |
-| `POST /api/admin/payouts/[id]/approve` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | Optional `{}` | `200`: `{ success: true, message, data: Payout }` (`403 SELF_ACTION_FORBIDDEN`) |
-| `POST /api/admin/payouts/[id]/complete` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `{ providerReference (3..128) }` | `200`: `{ success: true, message, data: Payout }` (`403 SELF_ACTION_FORBIDDEN`) |
-| `POST /api/admin/payouts/[id]/reject` | `IMPLEMENTED`, `PARTIALLY TESTED` *(RBAC `5-security`, service `8-withdrawal`)* | `{ reason (3..500) }` | `200`: `{ success: true, message, data: Payout }` + atomic `PAYOUT_REFUND` |
+| `GET /api/admin/payout-details` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service in `test-payout-redesign.mjs`)* | `requireAdmin`; `status? (PENDING\|VERIFIED\|REJECTED), page, limit` | `200`: `{ success: true, data: { payoutDetails, pagination } }` (masked bank/PAN + `user`) |
+| `POST /api/admin/payout-details/[id]/verify` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service in `test-payout-redesign.mjs`)* | `requireAdmin`; None (`id` UUID) | `200`: `{ success: true, message, data: SanitizedPayoutDetails }` (`403 SELF_ACTION_FORBIDDEN`, `400 LEGACY_UPI_DISABLED`) |
+| `POST /api/admin/payout-details/[id]/reject` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service in `test-payout-redesign.mjs`)* | `requireAdmin`; `{ reasonCode: PayoutRejectionReason, reasonDetails? }` | `200`: `{ success: true, message, data: SanitizedPayoutDetails }` |
+| `GET /api/admin/payouts` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service in `8-withdrawal` & `test-payout-redesign`)* | `requirePayoutOps`; `payoutQuerySchema` | `200`: `{ success: true, data: { payouts, pagination } }` |
+| `GET /api/admin/payouts/[id]` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service `getPayoutById` tested)* | `requirePayoutOps`; UUID `id` | `200`: `{ success: true, data: PayoutDetailWithTransactions }` (`404`) |
+| `POST /api/admin/payouts/[id]/start-verification` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `test-payout-redesign`)* | `requireAdmin`; None | `200`: `{ success: true, message, data: Payout }` (`UNDER_VERIFICATION`; `403 SELF_ACTION_FORBIDDEN`) |
+| `POST /api/admin/payouts/[id]/verify` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `test-payout-redesign`)* | `requireAdmin`; None | `200`: `{ success: true, message, data: Payout }` (`VERIFIED`; checks `PayoutDetails.VERIFIED` & cooldown) |
+| `POST /api/admin/payouts/[id]/approve` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `8-withdrawal` & `test-payout-redesign`)* | `requireAdmin`; Optional `{}` | `200`: `{ success: true, message, data: Payout }` (`data.status` = `"APPROVED"` or legacy `"PROCESSING"`; `409 COOLDOWN_ACTIVE`, `403 SELF_ACTION_FORBIDDEN`) |
+| `POST /api/admin/payouts/export` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `test-payout-redesign`)* | `requirePayoutOps`; Optional `{ payoutIds?, onlyUnexported?, force?, notes? }` | `200`: UTF-8 BOM `text/csv` attachment + `X-Export-Batch-Id`, `X-Export-Log-Id`, `X-Export-Row-Count`, `X-Export-Total-Amount`, `X-Export-Checksum`, `X-Export-Forced-Reexport`, `X-Export-Reexported-Count` (`409 REEXPORT_CONFIRMATION_REQUIRED`) |
+| `POST /api/admin/payouts/[id]/confirm` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `8-withdrawal` & `test-payout-redesign`)* | `requireFinanceChecker`; `{ utr (6..64 /^[A-Za-z0-9\-_]+$/) }` | `200`: `{ success: true, message, data: Payout }` (`CONFIRMED`; `403 MAKER_CHECKER_VIOLATION` if `approvedByAdminId === actorId`, `409 DUPLICATE_UTR`) |
+| `POST /api/admin/payouts/[id]/complete` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `8-withdrawal`)* | `requireFinanceChecker`; `{ providerReference (6..64 /^[A-Za-z0-9\-_]+$/) }` | `200`: `{ success: true, message, data: Payout }` (legacy compat; enforces 2-actor rule & `409 DUPLICATE_UTR`) |
+| `POST /api/admin/payouts/[id]/fail` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `test-payout-redesign`)* | `requireFinanceChecker`; `{ reason (3..500), reasonCode? }` | `200`: `{ success: true, message, isDuplicate, data: Payout }` (`FAILED` + atomic `PAYOUT_REFUND`; enforces 2-actor rule) |
+| `POST /api/admin/payouts/[id]/reject` | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service tested in `8-withdrawal` & `test-payout-redesign`)* | `requireAdmin`; `{ reason (3..500), reasonCode? }` | `200`: `{ success: true, message, data: Payout }` + atomic `PAYOUT_REFUND` (`FINANCE` blocked `403`) |
 
 ---
 
-## Part II: `INTERNAL ONLY` Backend Operations (`7` Route Files — Never Call From Frontend)
+## Part II: `INTERNAL ONLY` Backend Operations (`8` Route Files — Never Call From Frontend)
 
 | Method & Path | Status & Verification Scope | Auth / Gate | Purpose & Constraints |
 | --- | --- | --- | --- |
-| `GET, POST /api/cron/hold-release` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(auth checked in `5-security`, service tested in Phase 8.1; Phase 9.1 `CASHBACK_HOLD_RELEASED` dispatch is `IN DEVELOPMENT` locally)* | `Authorization: Bearer <CRON_SECRET>` (`500` if unset, `401` invalid) | Releases matured `heldBalance` -> `availableBalance` (`0 2 * * *` UTC). |
+| `GET, POST /api/cron/hold-release` | `INTERNAL ONLY`, `IN DEVELOPMENT`, `TESTED` *(concurrent release/reversal tested in `4-concurrency` & `test-payout-redesign`)* | `Authorization: Bearer <CRON_SECRET>` (`500` if unset, `401` invalid) | Releases matured `heldBalance` -> `availableBalance` + dispatches `CASHBACK_HOLD_RELEASED` (`0 2 * * *` UTC). |
 | `GET, POST /api/cron/flipkart-reports` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(auth tested in `test-phase6`/`5-security`; live Flipkart polling disabled unless `FLIPKART_POLLING_ENABLED === "true"`)* | `Bearer <CRON_SECRET>` + `FLIPKART_POLLING_ENABLED` | Polls Flipkart Affiliate Reports API (`0 3 * * *` UTC). Flipkart has no webhooks. |
-| `GET, POST /api/cron/retry-notifications` | `INTERNAL ONLY`, `IN DEVELOPMENT`, `TESTED` (`test-phase9-notifications.mjs` `8/8`) | `Bearer <CRON_SECRET>` | **Local Phase 9.1 (not yet deployed to Vercel):** retries transient `FAILED` notifications (`FOR UPDATE SKIP LOCKED`, max 5 attempts -> `PERMANENT_FAILURE`, `0 4 * * *` UTC). |
+| `GET, POST /api/cron/retry-notifications` | `INTERNAL ONLY`, `IN DEVELOPMENT`, `TESTED` (`test-phase9-notifications.mjs` `8/8`) | `Bearer <CRON_SECRET>` | Retries transient `FAILED` notifications (`FOR UPDATE SKIP LOCKED`, max 5 attempts -> `PERMANENT_FAILURE`, `0 4 * * *` UTC). |
+| `GET, POST /api/cron/payout-sla` | `INTERNAL ONLY`, `IN DEVELOPMENT`, `PARTIALLY TESTED` *(IST business-hour & SLA scan logic tested in `test-payout-redesign.mjs`)* | `Bearer <CRON_SECRET>` | Scans open payouts against `PAYOUT_SLA_HOURS` (default `48` IST business hours excluding Sat/Sun + `PAYOUT_SLA_HOLIDAYS`) and sends idempotent `ADMIN_ALERT_PAYOUT_SLA_BREACH` (`0 5 * * *` UTC). |
 | `GET, POST /api/webhooks/generic` | `INTERNAL ONLY`, `IMPLEMENTED`, `TESTED` (`test-phase6`, `test-phase7`, `test-conversion-validation`) | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + HMAC-SHA256 / token vs `GENERIC_WEBHOOK_SECRET` | Ingests generic postbacks (`503 PROVIDER_DISABLED` when kill-switched off; `413` > 1MB). |
 | `GET, POST /api/webhooks/admitad` | `INTERNAL ONLY`, `IMPLEMENTED`, `PARTIALLY TESTED` *(`test-phase6` / `test-conversion-validation`; disabled by default in kill-switch pending AM confirmation)* | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + static `?secret`/`?token` vs `ADMITAD_POSTBACK_SECRET` | Ingests Admitad postbacks. |
 | `GET, POST /api/webhooks/cuelinks` | `INTERNAL ONLY`, `IMPLEMENTED`, `TESTED` (`test-phase6`, `comprehensive-security-audit`, `test-conversion-validation`) | `CONVERSION_INGESTION_ENABLED_PROVIDERS` + static `?secret`/`?token` vs `CUELINKS_POSTBACK_SECRET` | Ingests Cuelinks postbacks (`503` when disabled). |
@@ -292,12 +311,11 @@ Every endpoint in this reference uses the standardized status labels below:
 ## Part III: Planned / Missing Frontend-Needed APIs (`NOT IMPLEMENTED` / `PROPOSED`)
 
 Do **not** build frontend integration code assuming these paths are final or available. Full draft specifications (explicitly marked `PROPOSED`, requiring backend owner approval) are documented separately in [FRONTEND_INTEGRATION_GAPS.md](./FRONTEND_INTEGRATION_GAPS.md):
-- Admin Payout Details KYC Verification (`GET /api/admin/payout-details`, `POST .../verify`, `POST .../reject`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
 - User Cashbacks List (`GET /api/cashbacks`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
 - User Debts List (`GET /api/wallet/debts`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
 - Paginated Wallet Transactions (`GET /api/wallet/transactions`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
-- Single User Withdrawal Detail (`GET /api/wallet/withdrawals/[id]`) & Single Admin Payout Detail (`GET /api/admin/payouts/[id]`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Single User Withdrawal Detail (`GET /api/wallet/withdrawals/[id]`) — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
 - Password Reset, Verification Email Resend & Auth Callback — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
 - Public Active Cashback Rate Preview & Coupon Tracking — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
-- Admin Notification Logs Viewer & `PERMANENT_FAILURE` Requeue — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
-- Outbound Automated Payout SDKs (`CASHFREE` / `RAZORPAYX`) & SMS Notifications — `PLANNED` / `NOT IMPLEMENTED`
+- Admin Notification Logs Viewer & `PERMANENT_FAILURE` Requeue + `AdminConversionsQuerySchema` `NEEDS_CAMPAIGN_RULE` fix — `NOT IMPLEMENTED` / `PLANNED` (`PROPOSED`)
+- Outbound Automated Payout SDKs (`CASHFREE` / `RAZORPAYX`) & SMS Notifications — `PLANNED`, `NOT IMPLEMENTED`

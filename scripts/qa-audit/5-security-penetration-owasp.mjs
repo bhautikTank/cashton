@@ -10,11 +10,21 @@
 
 import assert from "assert";
 import dotenv from "dotenv";
+import { createClient } from "@supabase/supabase-js";
 import { isSafeRedirectUrl } from "../../src/modules/affiliate-clicks/click.service.ts";
 
 dotenv.config({ path: ".env.local" });
 
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3000";
+
+function getSupabaseAdminClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+  return createClient(url, serviceKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === "function") {
@@ -51,6 +61,12 @@ export async function runSecurityPenetrationTests() {
   }
 
   const runId = Date.now();
+  const suffixA = String((runId % 9000) + 1000);
+  const suffixB = String(((runId + 1) % 9000) + 1000);
+  const acctA = `111122223333${suffixA}`;
+  const acctB = `444455556666${suffixB}`;
+  const panA = `ABCPE${suffixA}A`;
+  const panB = `XYZPE${suffixB}B`;
 
   // Setup User A & User B
   const userA = {
@@ -68,36 +84,59 @@ export async function runSecurityPenetrationTests() {
 
   let cookieA = "";
   let cookieB = "";
+  const createdAuthIds = [];
+  const supabaseAdmin = getSupabaseAdminClient();
 
-  await test("Setup User A & User B accounts and sessions", async () => {
-    // Register A
-    const regA = await fetch(`${BASE_URL}/api/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(userA),
-    });
-    assert.strictEqual(regA.status, 201);
-    const loginA = await fetch(`${BASE_URL}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: userA.email, password: userA.password }),
-    });
-    cookieA = extractCookies(loginA);
+  try {
+    await test("Setup User A & User B accounts and sessions", async () => {
+      // Register A
+      const regA = await fetch(`${BASE_URL}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(userA),
+      });
+      assert.strictEqual(regA.status, 201);
+      const regAJson = await regA.json();
+      if (regAJson?.user?.authUserId) {
+        createdAuthIds.push(regAJson.user.authUserId);
+        if (supabaseAdmin) {
+          await supabaseAdmin.auth.admin.updateUserById(regAJson.user.authUserId, {
+            email_confirm: true,
+          });
+        }
+      }
+      const loginA = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: userA.email, password: userA.password }),
+      });
+      assert.strictEqual(loginA.status, 200);
+      cookieA = extractCookies(loginA);
 
-    // Register B
-    const regB = await fetch(`${BASE_URL}/api/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(userB),
+      // Register B
+      const regB = await fetch(`${BASE_URL}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(userB),
+      });
+      assert.strictEqual(regB.status, 201);
+      const regBJson = await regB.json();
+      if (regBJson?.user?.authUserId) {
+        createdAuthIds.push(regBJson.user.authUserId);
+        if (supabaseAdmin) {
+          await supabaseAdmin.auth.admin.updateUserById(regBJson.user.authUserId, {
+            email_confirm: true,
+          });
+        }
+      }
+      const loginB = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: userB.email, password: userB.password }),
+      });
+      assert.strictEqual(loginB.status, 200);
+      cookieB = extractCookies(loginB);
     });
-    assert.strictEqual(regB.status, 201);
-    const loginB = await fetch(`${BASE_URL}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: userB.email, password: userB.password }),
-    });
-    cookieB = extractCookies(loginB);
-  });
 
   // ---------------------------------------------------------------------------
   // 5.1 BROKEN OBJECT LEVEL AUTHORIZATION (BOLA / IDOR)
@@ -118,31 +157,42 @@ export async function runSecurityPenetrationTests() {
     assert.strictEqual(jsonA.profile.email, userA.email); // Returns User A, ignores parameter!
   });
 
-  await test("BOLA: User A cannot mutate User B's payout details", async () => {
-    // User B sets payout details
-    await fetch(`${BASE_URL}/api/users/payout-details`, {
+  await test("BOLA: User A cannot mutate User B's bank+PAN payout details", async () => {
+    // User B sets bank+PAN payout details
+    const resB = await fetch(`${BASE_URL}/api/users/payout-details`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: cookieB },
       body: JSON.stringify({
-        payoutMethod: "UPI",
-        upiId: "userb@okaxis",
+        payoutMethod: "BANK",
+        accountHolderName: "User B",
+        accountNumber: acctB,
+        ifscCode: "HDFC0001234",
+        bankName: "HDFC Bank",
+        pan: panB,
       }),
     });
+    assert.strictEqual(resB.status, 200);
 
-    // User A sends update with User B's details attached in body
-    await fetch(`${BASE_URL}/api/users/payout-details`, {
+    // User A sets distinct bank+PAN payout details
+    const resA = await fetch(`${BASE_URL}/api/users/payout-details`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: cookieA },
       body: JSON.stringify({
-        payoutMethod: "UPI",
-        upiId: "usera@okaxis",
+        payoutMethod: "BANK",
+        accountHolderName: "User A",
+        accountNumber: acctA,
+        ifscCode: "ICIC0001234",
+        bankName: "ICICI Bank",
+        pan: panA,
       }),
     });
+    assert.strictEqual(resA.status, 200);
 
     // Check that User B's details remained completely untouched
     const checkB = await fetch(`${BASE_URL}/api/users/payout-details`, { headers: { Cookie: cookieB } });
     const bDetails = await checkB.json();
-    assert.strictEqual(bDetails.payoutDetails.upiIdMasked, "us••••rb@okaxis");
+    assert.strictEqual(bDetails.payoutDetails.accountNumberLast4, suffixB);
+    assert.strictEqual(bDetails.payoutDetails.panLast4, panB.slice(-4));
   });
 
   // ---------------------------------------------------------------------------
@@ -165,9 +215,15 @@ export async function runSecurityPenetrationTests() {
     { method: "POST", path: "/api/admin/coupons" },
     { method: "GET", path: "/api/admin/affiliate-clicks" },
     { method: "GET", path: "/api/admin/affiliate-clicks/summary" },
+    { method: "GET", path: "/api/admin/payout-details" },
     { method: "GET", path: "/api/admin/payouts" },
+    { method: "POST", path: "/api/admin/payouts/export" },
+    { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/start-verification" },
+    { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/verify" },
     { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/approve" },
+    { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/confirm" },
     { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/complete" },
+    { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/fail" },
     { method: "POST", path: "/api/admin/payouts/00000000-0000-0000-0000-000000000000/reject" },
   ];
 
@@ -207,6 +263,20 @@ export async function runSecurityPenetrationTests() {
     const res = await fetch(`${BASE_URL}/api/cron/hold-release`, {
       headers: { Authorization: "Bearer wrong-token-12345" },
     });
+    assert.strictEqual(res.status, 401);
+  });
+
+  await test("Cron /api/cron/payout-sla without header & with invalid token rejected with 401", async () => {
+    const resNoAuth = await fetch(`${BASE_URL}/api/cron/payout-sla`);
+    assert.strictEqual(resNoAuth.status, 401);
+    const resBadAuth = await fetch(`${BASE_URL}/api/cron/payout-sla`, {
+      headers: { Authorization: "Bearer wrong-token-12345" },
+    });
+    assert.strictEqual(resBadAuth.status, 401);
+  });
+
+  await test("Cron /api/cron/retry-notifications without header rejected with 401", async () => {
+    const res = await fetch(`${BASE_URL}/api/cron/retry-notifications`);
     assert.strictEqual(res.status, 401);
   });
 
@@ -252,15 +322,47 @@ export async function runSecurityPenetrationTests() {
     assert.strictEqual(p.authUserId, undefined);
   });
 
-  await test("Payout details API suppresses raw bank account number, ciphertexts, and authTag", async () => {
+  await test("Payout details API suppresses raw bank account number, raw PAN, ciphertexts, hashes, and authTag", async () => {
     const res = await fetch(`${BASE_URL}/api/users/payout-details`, { headers: { Cookie: cookieB } });
     const json = await res.json();
     const raw = JSON.stringify(json);
-    assert.strictEqual(raw.includes("userb@okaxis"), false); // Raw UPI handle never present
+    assert.strictEqual(raw.includes(acctB), false);
+    assert.strictEqual(raw.includes(panB), false);
     assert.strictEqual(json.payoutDetails.encryptedAccountNumber, undefined);
+    assert.strictEqual(json.payoutDetails.encryptedPan, undefined);
+    assert.strictEqual(json.payoutDetails.bankAccountHash, undefined);
+    assert.strictEqual(json.payoutDetails.panHash, undefined);
     assert.strictEqual(json.payoutDetails.authTag, undefined);
     assert.strictEqual(json.payoutDetails.iv, undefined);
   });
+  } finally {
+    const { Client } = await import("pg");
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      const emails = [userA.email, userB.email];
+      const userRows = await client.query('SELECT id, "authUserId" FROM "User" WHERE email = ANY($1::text[])', [emails]);
+      const userIds = userRows.rows.map((r) => r.id);
+      for (const r of userRows.rows) {
+        if (r.authUserId && !createdAuthIds.includes(r.authUserId)) {
+          createdAuthIds.push(r.authUserId);
+        }
+      }
+      if (userIds.length > 0) {
+        await client.query('DELETE FROM "NotificationLog" WHERE "userId" = ANY($1::text[]) OR recipient = ANY($2::text[])', [userIds, emails]);
+        await client.query('DELETE FROM "PayoutDetails" WHERE "userId" = ANY($1::text[])', [userIds]);
+        await client.query('DELETE FROM "Wallet" WHERE "userId" = ANY($1::text[])', [userIds]);
+        await client.query('DELETE FROM "User" WHERE id = ANY($1::text[])', [userIds]);
+      }
+    } finally {
+      await client.end();
+    }
+    if (supabaseAdmin) {
+      for (const authId of createdAuthIds) {
+        await supabaseAdmin.auth.admin.deleteUser(authId).catch(() => {});
+      }
+    }
+  }
 
   console.log(`\nDiscipline 5 Results: ${passed} Passed, ${failed} Failed`);
   return { category: "Security & Penetration Testing (OWASP)", passed, failed };

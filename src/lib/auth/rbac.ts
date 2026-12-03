@@ -65,6 +65,13 @@ export function isAdminRole(role: UserRole): boolean {
 }
 
 /**
+ * Helper to check if role can act as Finance Checker (FINANCE or SUPER_ADMIN).
+ */
+export function isFinanceRole(role: UserRole): boolean {
+  return role === UserRole.FINANCE || role === UserRole.SUPER_ADMIN;
+}
+
+/**
  * Ensures the caller is authenticated AND their server-side database role
  * matches one of the specified allowed roles.
  *
@@ -102,4 +109,19 @@ export async function requireRole(
  */
 export async function requireAdmin(): Promise<AuthResult> {
   return requireRole([UserRole.ADMIN, UserRole.SUPER_ADMIN]);
+}
+
+/**
+ * Helper to require Finance Checker privileges (FINANCE or SUPER_ADMIN).
+ * Used for confirming UTR settlements or failing approved payouts.
+ */
+export async function requireFinanceChecker(): Promise<AuthResult> {
+  return requireRole([UserRole.FINANCE, UserRole.SUPER_ADMIN]);
+}
+
+/**
+ * Helper to require Payout Operations read/export access (ADMIN, FINANCE, or SUPER_ADMIN).
+ */
+export async function requirePayoutOps(): Promise<AuthResult> {
+  return requireRole([UserRole.ADMIN, UserRole.FINANCE, UserRole.SUPER_ADMIN]);
 }

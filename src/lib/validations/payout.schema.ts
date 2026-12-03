@@ -3,10 +3,59 @@ import { Decimal } from "@prisma/client/runtime/client";
 
 const ifscRegex = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const upiRegex = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/;
+const panStructureRegex = /^[A-Z]{5}\d{4}[A-Z]$/;
+
+export const PAYOUT_REJECTION_REASONS = [
+  "INVALID_IFSC",
+  "NAME_MISMATCH",
+  "ACCOUNT_NOT_FOUND",
+  "PAN_INVALID",
+  "PAN_NAME_MISMATCH",
+  "DUPLICATE_ACCOUNT",
+  "SUSPICIOUS_ACTIVITY",
+  "BANK_TRANSFER_REJECTED",
+  "COOLDOWN_ACTIVE",
+  "OTHER",
+] as const;
+
+export const payoutRejectionReasonSchema = z.enum(PAYOUT_REJECTION_REASONS);
+
+export const PAYOUT_STATUS_VALUES = [
+  "PENDING",
+  "PROCESSING",
+  "PAID",
+  "FAILED",
+  "REJECTED",
+  "PENDING_VERIFICATION",
+  "UNDER_VERIFICATION",
+  "VERIFIED",
+  "APPROVED",
+  "CONFIRMED",
+] as const;
+
+export const panSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .superRefine((val, ctx) => {
+    if (!panStructureRegex.test(val)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "PAN must be 10 characters in valid format (e.g. ABCPE1234F)",
+      });
+      return;
+    }
+    if (val[3] !== "P") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Only individual PAN cards are accepted (4th character must be 'P')",
+      });
+    }
+  });
 
 export const payoutDetailsSchema = z
   .object({
-    payoutMethod: z.enum(["BANK", "UPI"]),
+    payoutMethod: z.enum(["BANK", "UPI"]).default("BANK"),
     accountHolderName: z
       .string()
       .trim()
@@ -37,6 +86,7 @@ export const payoutDetailsSchema = z
       .optional()
       .nullable()
       .transform((v) => (v === "" ? null : v)),
+    pan: panSchema.optional().nullable(),
     upiId: z
       .string()
       .trim()
@@ -68,6 +118,13 @@ export const payoutDetailsSchema = z
           code: z.ZodIssueCode.custom,
           path: ["ifscCode"],
           message: "IFSC code is required for bank transfer",
+        });
+      }
+      if (!data.pan) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["pan"],
+          message: "PAN number is required for bank payout verification",
         });
       }
     } else if (data.payoutMethod === "UPI") {
@@ -141,17 +198,45 @@ export const withdrawalRequestSchema = z
 
 export type WithdrawalRequestInput = z.infer<typeof withdrawalRequestSchema>;
 
+export const adminPayoutDetailsRejectSchema = z
+  .object({
+    reasonCode: payoutRejectionReasonSchema,
+    reasonDetails: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export type AdminPayoutDetailsRejectInput = z.infer<typeof adminPayoutDetailsRejectSchema>;
+
+export const adminPayoutDetailsQuerySchema = z.object({
+  status: z.enum(["PENDING", "VERIFIED", "REJECTED"]).optional(),
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(20),
+});
+
+export type AdminPayoutDetailsQueryInput = z.infer<typeof adminPayoutDetailsQuerySchema>;
+
 export const adminApprovePayoutSchema = z.object({}).strict();
 
 export type AdminApprovePayoutInput = z.infer<typeof adminApprovePayoutSchema>;
 
+export const utrSchema = z
+  .string()
+  .trim()
+  .min(6, "UTR must be at least 6 characters")
+  .max(64, "UTR must not exceed 64 characters")
+  .regex(/^[A-Za-z0-9\-_]+$/, "UTR must contain only alphanumeric characters, hyphens, or underscores");
+
+export const adminConfirmPayoutSchema = z
+  .object({
+    utr: utrSchema,
+  })
+  .strict();
+
+export type AdminConfirmPayoutInput = z.infer<typeof adminConfirmPayoutSchema>;
+
 export const adminCompletePayoutSchema = z
   .object({
-    providerReference: z
-      .string()
-      .trim()
-      .min(3, "Provider reference or UTR is required to mark as paid")
-      .max(128),
+    providerReference: utrSchema,
   })
   .strict();
 
@@ -164,13 +249,38 @@ export const adminRejectPayoutSchema = z
       .trim()
       .min(3, "Rejection reason is required")
       .max(500),
+    reasonCode: payoutRejectionReasonSchema.optional(),
   })
   .strict();
 
 export type AdminRejectPayoutInput = z.infer<typeof adminRejectPayoutSchema>;
 
+export const adminFailPayoutSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Failure reason is required")
+      .max(500),
+    reasonCode: payoutRejectionReasonSchema.optional(),
+  })
+  .strict();
+
+export type AdminFailPayoutInput = z.infer<typeof adminFailPayoutSchema>;
+
+export const adminExportPayoutsSchema = z
+  .object({
+    payoutIds: z.array(z.string().uuid()).min(1).max(500).optional(),
+    onlyUnexported: z.boolean().default(false),
+    force: z.boolean().default(false),
+    notes: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export type AdminExportPayoutsInput = z.infer<typeof adminExportPayoutsSchema>;
+
 export const payoutQuerySchema = z.object({
-  status: z.enum(["PENDING", "PROCESSING", "PAID", "FAILED", "REJECTED"]).optional(),
+  status: z.enum(PAYOUT_STATUS_VALUES).optional(),
   userId: z.string().uuid().optional(),
   page: z.coerce.number().int().positive().default(1),
   limit: z.coerce.number().int().positive().max(100).default(20),

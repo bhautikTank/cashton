@@ -1,37 +1,30 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
-import { requireAdmin } from "@/src/lib/auth/rbac";
+import { requireFinanceChecker } from "@/src/lib/auth/rbac";
 import { adminCompletePayoutSchema } from "@/src/lib/validations/payout.schema";
-import { completePayout, PayoutServiceError } from "@/src/modules/payout/payout.service";
-
-const uuidSchema = z.string().uuid();
+import { completePayout } from "@/src/modules/payout/payout.service";
+import {
+  handlePayoutRouteError,
+  parseJsonBodySafe,
+  validateUuidParam,
+} from "@/src/modules/payout/payout-route.helpers";
 
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const authResult = await requireAdmin();
+  const authResult = await requireFinanceChecker();
   if (!authResult.success) {
     return authResult.response;
   }
 
   const { id: payoutId } = await context.params;
-  if (!payoutId || !uuidSchema.safeParse(payoutId).success) {
-    return NextResponse.json(
-      { success: false, message: "Valid Payout UUID is required" },
-      { status: 400 }
-    );
-  }
+  const badId = validateUuidParam(payoutId, "Payout");
+  if (badId) return badId;
 
-  const body = await request.json().catch(() => null);
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return NextResponse.json(
-      { success: false, message: "Invalid JSON request body" },
-      { status: 400 }
-    );
-  }
+  const bodyRes = await parseJsonBodySafe(request);
+  if (!bodyRes.ok) return bodyRes.response;
 
-  const parsed = adminCompletePayoutSchema.safeParse(body);
+  const parsed = adminCompletePayoutSchema.safeParse(bodyRes.data);
   if (!parsed.success) {
     return NextResponse.json(
       {
@@ -44,31 +37,21 @@ export async function POST(
   }
 
   try {
-    const adminId = authResult.data.profile.id;
     const result = await completePayout(
       payoutId,
-      adminId,
+      authResult.data.profile.id,
       parsed.data.providerReference
     );
     return NextResponse.json({
       success: true,
-      message: `Payout ${payoutId} marked as PAID with reference ${parsed.data.providerReference}`,
+      message: `Payout ${payoutId} completed with reference ${parsed.data.providerReference}`,
       data: result,
     });
-  } catch (err: unknown) {
-    if (err instanceof PayoutServiceError) {
-      return NextResponse.json(
-        { success: false, code: err.code, message: err.message },
-        { status: err.statusCode }
-      );
-    }
-    console.error(`[AdminPayoutCompleteAPI] Error completing payout ${payoutId}:`, err);
-    return NextResponse.json(
-      {
-        success: false,
-        message: "Failed to complete payout",
-      },
-      { status: 500 }
+  } catch (err) {
+    return handlePayoutRouteError(
+      err,
+      `[AdminPayoutCompleteAPI] ${payoutId}:`,
+      "Failed to complete payout"
     );
   }
 }

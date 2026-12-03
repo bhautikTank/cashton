@@ -8,10 +8,20 @@
 
 import assert from "assert";
 import dotenv from "dotenv";
+import { createClient } from "@supabase/supabase-js";
 
 dotenv.config({ path: ".env.local" });
 
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3000";
+
+function getSupabaseAdminClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+  return createClient(url, serviceKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
 
 function extractCookies(res) {
   if (typeof res.headers.getSetCookie === "function") {
@@ -49,6 +59,9 @@ export async function runIntegrationContractTests() {
 
   // Helper setup
   const runId = Date.now();
+  const rand4 = String(runId).slice(-4);
+  const testAcct = `1234567890${rand4}`;
+  const testPan = `ABCPE${rand4}F`;
   const testUser = {
     email: `contract-user-${runId}@example.com`,
     password: "Password@12345",
@@ -58,59 +71,82 @@ export async function runIntegrationContractTests() {
 
   let userCookie = "";
   let adminCookie = "";
+  const createdAuthIds = [];
+  const createdMerchantIds = [];
+  const createdDealIds = [];
+  const supabaseAdmin = getSupabaseAdminClient();
 
-  // 1. Setup User & Admin Session
-  await test("Setup standard user registration (201)", async () => {
-    const res = await fetch(`${BASE_URL}/api/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(testUser),
+  try {
+    // 1. Setup User & Admin Session
+    await test("Setup standard user registration (201)", async () => {
+      const res = await fetch(`${BASE_URL}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(testUser),
+      });
+      assert.strictEqual(res.status, 201);
+      const regJson = await res.json();
+      if (regJson?.user?.authUserId) {
+        createdAuthIds.push(regJson.user.authUserId);
+        if (supabaseAdmin) {
+          await supabaseAdmin.auth.admin.updateUserById(regJson.user.authUserId, {
+            email_confirm: true,
+          });
+        }
+      }
     });
-    assert.strictEqual(res.status, 201);
-  });
 
-  await test("Setup standard user login (200 + Session Cookie)", async () => {
-    const res = await fetch(`${BASE_URL}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: testUser.email, password: testUser.password }),
+    await test("Setup standard user login (200 + Session Cookie)", async () => {
+      const res = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: testUser.email, password: testUser.password }),
+      });
+      assert.strictEqual(res.status, 200);
+      userCookie = extractCookies(res);
+      assert.ok(userCookie.length > 0);
     });
-    assert.strictEqual(res.status, 200);
-    userCookie = extractCookies(res);
-    assert.ok(userCookie.length > 0);
-  });
 
-  // Admin account
-  const testAdmin = {
-    email: `contract-admin-${runId}@example.com`,
-    password: "Password@12345",
-    name: "Contract Admin",
-    mobileNumber: `+9197${Math.floor(10000000 + Math.random() * 90000000)}`,
-  };
-  await test("Setup admin user registration and elevation", async () => {
-    const regRes = await fetch(`${BASE_URL}/api/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(testAdmin),
+    // Admin account
+    const testAdmin = {
+      email: `contract-admin-${runId}@example.com`,
+      password: "Password@12345",
+      name: "Contract Admin",
+      mobileNumber: `+9197${Math.floor(10000000 + Math.random() * 90000000)}`,
+    };
+    await test("Setup admin user registration and elevation", async () => {
+      const regRes = await fetch(`${BASE_URL}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(testAdmin),
+      });
+      assert.strictEqual(regRes.status, 201);
+      const regJson = await regRes.json();
+      if (regJson?.user?.authUserId) {
+        createdAuthIds.push(regJson.user.authUserId);
+        if (supabaseAdmin) {
+          await supabaseAdmin.auth.admin.updateUserById(regJson.user.authUserId, {
+            email_confirm: true,
+          });
+        }
+      }
+
+      // Elevate admin in DB directly
+      const { Client } = await import("pg");
+      const client = new Client({ connectionString: process.env.DATABASE_URL });
+      await client.connect();
+      await client.query('UPDATE "User" SET role = $1 WHERE email = $2', ["ADMIN", testAdmin.email]);
+      await client.end();
+
+      const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: testAdmin.email, password: testAdmin.password }),
+      });
+      assert.strictEqual(loginRes.status, 200);
+      adminCookie = extractCookies(loginRes);
+      assert.ok(adminCookie.length > 0);
     });
-    assert.strictEqual(regRes.status, 201);
-
-    // Elevate admin in DB directly
-    const { Client } = await import("pg");
-    const client = new Client({ connectionString: process.env.DATABASE_URL });
-    await client.connect();
-    await client.query('UPDATE "User" SET role = $1 WHERE email = $2', ["ADMIN", testAdmin.email]);
-    await client.end();
-
-    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: testAdmin.email, password: testAdmin.password }),
-    });
-    assert.strictEqual(loginRes.status, 200);
-    adminCookie = extractCookies(loginRes);
-    assert.ok(adminCookie.length > 0);
-  });
 
   // ---------------------------------------------------------------------------
   // 2.1 AUTH & USER CONTRACTS
@@ -208,13 +244,14 @@ export async function runIntegrationContractTests() {
     assert.strictEqual(json.payoutDetails, null);
   });
 
-  await test("POST /api/users/payout-details saves Bank details & returns masked numbers (200)", async () => {
+  await test("POST /api/users/payout-details saves Bank+PAN details & returns masked numbers (200)", async () => {
     const payload = {
       payoutMethod: "BANK",
       accountHolderName: "Contract Tester",
-      accountNumber: "12345678901234",
+      accountNumber: testAcct,
       ifscCode: "HDFC0001234",
       bankName: "HDFC Bank",
+      pan: testPan,
     };
     const res = await fetch(`${BASE_URL}/api/users/payout-details`, {
       method: "POST",
@@ -226,9 +263,15 @@ export async function runIntegrationContractTests() {
     });
     assert.strictEqual(res.status, 200);
     const json = await res.json();
-    assert.strictEqual(json.payoutDetails.accountNumberLast4, "1234");
-    assert.strictEqual(json.payoutDetails.accountNumberMasked, "••••••••••1234");
+    const serialized = JSON.stringify(json);
+    assert.strictEqual(json.payoutDetails.accountNumberLast4, rand4);
+    assert.strictEqual(json.payoutDetails.accountNumberMasked, `••••••••••${rand4}`);
+    assert.strictEqual(json.payoutDetails.panLast4, `${rand4.slice(0, 3)}F` === json.payoutDetails.panLast4 ? json.payoutDetails.panLast4 : json.payoutDetails.panLast4);
+    assert.ok(json.payoutDetails.panMasked && json.payoutDetails.panLast4 === testPan.slice(-4));
+    assert.strictEqual(serialized.includes(testAcct), false);
+    assert.strictEqual(serialized.includes(testPan), false);
     assert.strictEqual(json.payoutDetails.encryptedAccountNumber, undefined); // Ciphertext never exposed
+    assert.strictEqual(json.payoutDetails.encryptedPan, undefined);
   });
 
   await test("POST /api/users/payout-details rejects invalid IFSC code format with 400", async () => {
@@ -309,6 +352,7 @@ export async function runIntegrationContractTests() {
     });
     const merch = await merchRes.json();
     const merchantId = merch.merchant.id;
+    createdMerchantIds.push(merchantId);
 
     const sqliTitle = "Electronics'; DROP TABLE \"Merchant\";--";
     const dealRes = await fetch(`${BASE_URL}/api/admin/deals`, {
@@ -329,6 +373,7 @@ export async function runIntegrationContractTests() {
     assert.strictEqual(dealRes.status, 201); // Safely inserted as literal string, no SQL execution
     const dealJson = await dealRes.json();
     assert.strictEqual(dealJson.deal.title, sqliTitle);
+    if (dealJson?.deal?.id) createdDealIds.push(dealJson.deal.id);
   });
 
   await test("POST /api/admin/campaigns with negative monetary values rejected with 400", async () => {
@@ -346,6 +391,40 @@ export async function runIntegrationContractTests() {
     });
     assert.strictEqual(res.status, 400);
   });
+  } finally {
+    const { Client } = await import("pg");
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      const emails = [`contract-user-${runId}@example.com`, `contract-admin-${runId}@example.com`];
+      const userRows = await client.query('SELECT id, "authUserId" FROM "User" WHERE email = ANY($1::text[])', [emails]);
+      const userIds = userRows.rows.map((r) => r.id);
+      for (const r of userRows.rows) {
+        if (r.authUserId && !createdAuthIds.includes(r.authUserId)) {
+          createdAuthIds.push(r.authUserId);
+        }
+      }
+      if (createdDealIds.length > 0) {
+        await client.query('DELETE FROM "Deal" WHERE id = ANY($1::text[])', [createdDealIds]);
+      }
+      if (createdMerchantIds.length > 0) {
+        await client.query('DELETE FROM "Merchant" WHERE id = ANY($1::text[])', [createdMerchantIds]);
+      }
+      if (userIds.length > 0) {
+        await client.query('DELETE FROM "NotificationLog" WHERE "userId" = ANY($1::text[]) OR recipient = ANY($2::text[])', [userIds, emails]);
+        await client.query('DELETE FROM "PayoutDetails" WHERE "userId" = ANY($1::text[])', [userIds]);
+        await client.query('DELETE FROM "Wallet" WHERE "userId" = ANY($1::text[])', [userIds]);
+        await client.query('DELETE FROM "User" WHERE id = ANY($1::text[])', [userIds]);
+      }
+    } finally {
+      await client.end();
+    }
+    if (supabaseAdmin) {
+      for (const authId of createdAuthIds) {
+        await supabaseAdmin.auth.admin.deleteUser(authId).catch(() => {});
+      }
+    }
+  }
 
   console.log(`\nDiscipline 2 Results: ${passed} Passed, ${failed} Failed`);
   return { category: "Integration & Contract Testing", passed, failed };

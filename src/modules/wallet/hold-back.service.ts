@@ -1,4 +1,4 @@
-import { prisma } from "@/src/lib/prisma";
+import { prisma, INTERACTIVE_TX_OPTIONS } from "@/src/lib/prisma";
 import { Prisma } from "@/src/generated/prisma/client";
 import { notifyCashbackHoldReleased } from "@/src/lib/notifications/notification.service";
 
@@ -43,13 +43,25 @@ export async function processEligibleHoldReleases(
   for (const cb of eligibleCashbacks) {
     try {
       const releaseAmount = await prisma.$transaction(async (tx) => {
-        // Acquire row lock to serialize concurrent cron workers processing the same cashback
+        // Resolve wallet ID first so canonical lock order matches executeMultiStageReversal (Wallet -> Cashback)
+        const walletRef = await tx.wallet.findUnique({
+          where: { userId: cb.userId },
+          select: { id: true },
+        });
+        if (!walletRef) {
+          throw new Error(`Wallet not found for user ${cb.userId}`);
+        }
+
+        // Canonical lock order: Wallet FOR UPDATE first, then Cashback FOR UPDATE
+        await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${walletRef.id} FOR UPDATE`;
         await tx.$queryRaw`SELECT id FROM "Cashback" WHERE id = ${cb.id} FOR UPDATE`;
 
-        // Re-read under transaction to prevent concurrent double-release
+        // Re-read fresh Cashback & Wallet state strictly under both locks
         const current = await tx.cashback.findUnique({
           where: { id: cb.id },
-          include: { user: { include: { wallet: true } } },
+        });
+        const wallet = await tx.wallet.findUniqueOrThrow({
+          where: { id: walletRef.id },
         });
 
         if (
@@ -61,12 +73,12 @@ export async function processEligibleHoldReleases(
           return null;
         }
 
-        const wallet = current.user?.wallet;
-        if (!wallet) {
-          throw new Error(`Wallet not found for user ${current.userId}`);
-        }
-
         const amountToRelease = current.heldAmount;
+        if (wallet.heldBalance.lessThan(amountToRelease)) {
+          throw new Error(
+            `Wallet ${wallet.id} heldBalance (${wallet.heldBalance.toFixed(2)}) is below cashback heldAmount (${amountToRelease.toFixed(2)})`
+          );
+        }
 
         // 1. Move funds from heldBalance to availableBalance
         await tx.wallet.update({
@@ -100,7 +112,7 @@ export async function processEligibleHoldReleases(
         });
 
         return amountToRelease;
-      });
+      }, INTERACTIVE_TX_OPTIONS);
 
       if (releaseAmount && releaseAmount.greaterThan(0)) {
         processedCount++;

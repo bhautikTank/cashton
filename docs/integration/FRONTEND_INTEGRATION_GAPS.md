@@ -1,7 +1,7 @@
 # CashTon Missing & Proposed APIs (`FRONTEND_INTEGRATION_GAPS.md`)
 
 > **PRE-INTEGRATION PREPARATION ONLY — PROPOSED CONTRACTS NOT APPROVED**  
-> Every API path and payload listed in this document is **`NOT IMPLEMENTED`** and **`PROPOSED`** for future backend phases. None of these routes exist in `cashton/app/api/`, and none are approved for frontend consumption until backend design approval, implementation, security review, and owner sign-off occur.
+> Every API path and payload marked `PROPOSED` in this document is **`NOT IMPLEMENTED`** for future backend phases and is not approved for frontend consumption until backend design approval, implementation, security review, and owner sign-off occur. (`GAP-01` and `GET /api/admin/payouts/[id]` were recently implemented in the local workspace as `IN DEVELOPMENT` and still require commit/deploy + HTTP verification.)
 
 ---
 
@@ -9,7 +9,7 @@
 
 | Gap ID | Priority | Needed Feature | Current Backend State | Target Status | DB Migration Needed? |
 | --- | --- | --- | --- | --- | --- |
-| **GAP-01** | **P0 Blocker** | Admin `PayoutDetails` KYC Verification Queue & Verify/Reject APIs | Only user `GET/POST /api/users/payout-details` exist (`PayoutDetails` + `PayoutVerificationStatus` exist in DB) | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No *(optional audit fields only)* |
+| **GAP-01** | **P0 *(Implemented Locally)*** | Admin `PayoutDetails` KYC Verification Queue & Verify/Reject APIs | Implemented locally (`GET /api/admin/payout-details`, `POST .../verify`, `POST .../reject`) + bank/PAN schema & blind-index fields | `IN DEVELOPMENT`, `PARTIALLY TESTED` *(pending commit/deploy & HTTP tests)* | Applied (`20261201170000`, `20261201170100`, `20261202110000`) |
 | **GAP-02** | **P1 High** | User Cashback History List (`GET /api/cashbacks`) | Service `getUserCashbacks` exists in `cashback.service.ts`; no HTTP route | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No |
 | **GAP-03** | **P1 High** | User Debts List (`GET /api/wallet/debts`) | `POST /api/wallet/debts/[id]/dispute` exists, but user has no API to list their `CashbackDebt` IDs | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No |
 | **GAP-04** | **P1 High** | Paginated Wallet Transactions (`GET /api/wallet/transactions`) | `/api/wallet/summary` returns max 20 rows (`take: 20`), no pagination/filters | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No |
@@ -17,21 +17,20 @@
 | **GAP-06** | **P1 High** | Password Reset, Verification Resend & Auth PKCE Callback | Only `register`, `login`, `logout`, `me` exist in `app/api/auth/` | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No *(uses Supabase Auth)* |
 | **GAP-07** | **P2 Medium** | Public Cashback Rate Hint on Deals & Merchants | `Deal`/`Merchant` store no rate columns; rates live dynamically in `Campaign` | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No *(computed server-side)* |
 | **GAP-08** | **P2 Medium** | Coupon Click / Usage Tracking & Shared Rate Limiting | Deals have `/click`, Coupons do not (`usageLimit` unused); IP limiter is process-local `Map` | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | Optional / Redis |
-| **GAP-09** | **P2 Medium** | Admin Notification Logs / Requeue, Single Payout Detail & `NEEDS_CAMPAIGN_RULE` Query Fix | `NotificationLog` & `getPayoutById` are `INTERNAL ONLY` / unused via admin HTTP; conversion filter omits `NEEDS_CAMPAIGN_RULE` | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No |
-| **GAP-10** | **P2 Medium** | Uncommitted Phase 9.1 Sync & `app/dashboard/page.tsx` Schema Drift | Phase 9.1 exists locally (`IN DEVELOPMENT`); `dashboard/page.tsx` lacks `heldBalance`/`debtBalance` types | `IN DEVELOPMENT` | No *(20261130150000 applied)* |
+| **GAP-09** | **P2 Medium** | Admin Notification Logs / Requeue & `NEEDS_CAMPAIGN_RULE` Query Fix | `GET /api/admin/payouts/[id]` now `IN DEVELOPMENT`; `NotificationLog` remains `INTERNAL ONLY`; conversion filter omits `NEEDS_CAMPAIGN_RULE` | `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` | No |
+| **GAP-10** | **P2 Medium** | Local Phase 9.1 + Phase 13 Code Sync & `app/dashboard/page.tsx` Drift | Phase 9.1 + Phase 13 Bank-Transfer-Only Payout Redesign (`AUD-01`–`AUD-12`) exist locally (`IN DEVELOPMENT`); `dashboard/page.tsx` lacks `heldBalance`, `debtBalance`, `pan`, and new payout states | `IN DEVELOPMENT` | All `18` applied in prod Postgres |
 | **GAP-11** | **P3 Future** | Automated Payout SDKs (`CASHFREE` / `RAZORPAYX`) & SMS Alerts | Webhook stub verifies HMAC callbacks only; withdrawals hardcode `provider: "MANUAL"`; SMS out of scope | `PLANNED`, `NOT IMPLEMENTED` | Maybe |
 
 ---
 
 ## Detailed Gap & Proposed Contract Specifications
 
-### GAP-01 (`P0 Blocker`): Admin Payout Details Verification APIs
-- **Status:** `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED` *(requires backend approval)*
-- **Why Needed:** `POST /api/wallet/withdrawals` requires `PayoutDetails.status === "VERIFIED"`, and `POST /api/users/payout-details` resets status to `"PENDING"` on every edit. No admin HTTP endpoint exists today to review or verify/reject `PayoutDetails` (documented limitation in `PROJECT_STATUS.md`).
-- **Proposed Draft Contract:**
-  - `GET /api/admin/payout-details?status=PENDING&page=1&limit=20` (`requireAdmin()`) -> returns masked `PayoutDetails` joined with `user { id, name, email }`.
-  - `POST /api/admin/payout-details/[id]/verify` (`requireAdmin()`) -> transitions `PENDING -> VERIFIED`; forbids self-verification.
-  - `POST /api/admin/payout-details/[id]/reject` (`requireAdmin()`, `{ reason }`) -> sets `REJECTED`.
+### GAP-01 (`P0 — Implemented Locally, Pending Deploy/HTTP Tests`): Admin Payout Details Verification APIs
+- **Status:** `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service logic verified in `test-payout-redesign.mjs` 11/11 on production Postgres; HTTP route wrappers awaiting commit/deploy & HTTP E2E)*
+- **Implemented Locally (`cashton/app/api/admin/payout-details/`):**
+  - `GET /api/admin/payout-details?status=PENDING&page=1&limit=20` (`requireAdmin()`) -> returns masked Bank + PAN `PayoutDetails` joined with `user { id, name, email, mobileNumber }` and `verifiedByAdmin`.
+  - `POST /api/admin/payout-details/[id]/verify` (`requireAdmin()`) -> transitions `PENDING -> VERIFIED`; forbids self-verification (`403 SELF_ACTION_FORBIDDEN`) & disabled UPI (`400 LEGACY_UPI_DISABLED`), preserves `bankDetailsUpdatedAt` cooldown timer.
+  - `POST /api/admin/payout-details/[id]/reject` (`requireAdmin()`, `{ reasonCode, reasonDetails? }`) -> sets `REJECTED` with structured `PayoutRejectionReason`.
 
 ---
 
@@ -94,19 +93,19 @@
 ---
 
 ### GAP-09 (`P2 Medium`): Admin Operational Endpoints & Query Filter Fix
-- **Status:** `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED`
+- **Status:** Partially resolved (`GET /api/admin/payouts/[id]` now `IN DEVELOPMENT`); remaining items `NOT IMPLEMENTED`, `PLANNED`, `PROPOSED`:
 - **Items Needed:**
   1. `GET /api/admin/notifications` & `POST /api/admin/notifications/[id]/requeue` (logged backlog from Phase 9.1 review for `PERMANENT_FAILURE` inspection/requeue).
-  2. `GET /api/admin/payouts/[id]` (exposing `getPayoutById(..., true)` for single admin payout audit view).
-  3. **Query Schema Fix:** `AdminConversionsQuerySchema` (`src/lib/validations/conversion.schema.ts`) omits `NEEDS_CAMPAIGN_RULE` from `ConversionStatusEnum`, even though Prisma `ConversionStatus` includes it.
+  2. **Query Schema Fix:** `AdminConversionsQuerySchema` (`src/lib/validations/conversion.schema.ts`) omits `NEEDS_CAMPAIGN_RULE` from `ConversionStatusEnum`, even though Prisma `ConversionStatus` includes it.
+  *(Note: `GET /api/admin/payouts/[id]` was implemented locally under `requirePayoutOps()` in Phase 13.)*
 
 ---
 
-### GAP-10 (`P2 Medium`): Local Phase 9.1 Uncommitted Code & Existing UI Drift
+### GAP-10 (`P2 Medium`): Local Uncommitted Phase 9.1 & Phase 13 Code + Existing UI Drift
 - **Status:** `IN DEVELOPMENT`
 - **Details:**
-  1. Phase 9.1 (`/api/cron/retry-notifications`, `CASHBACK_HOLD_RELEASED` dispatch, `PROCESSING`/`PERMANENT_FAILURE` notification statuses) exists in the local workspace (`git status`) and its DB migration (`20261130150000`) is applied, but it is not yet committed/deployed to `https://cashton.vercel.app` (`89b79a5`).
-  2. Existing `cashton/app/dashboard/page.tsx` contains outdated `WalletSummary` types (missing `heldBalance`, `debtBalance`, and 8 ledger categories) and does not reflect `hold-back` or `debt` UX. *(Do not edit frontend code during this pre-integration phase.)*
+  1. Phase 9.1 (`/api/cron/retry-notifications`, `CASHBACK_HOLD_RELEASED` dispatch) and Phase 13 Bank-Transfer-Only Payout Redesign + Security Remediation (`AUD-01`–`AUD-12`, `/api/admin/payout-details*`, `/api/admin/payouts/{export,[id]/{start-verification,verify,approve,confirm,fail,reject}}`, `/api/cron/payout-sla`) exist in the local workspace and all `18` DB migrations are applied in production Supabase Postgres, while code commit/push/Vercel deploy awaits approval.
+  2. Existing `cashton/app/dashboard/page.tsx` contains outdated `WalletSummary`, `PayoutDetails`, and `PayoutStatus` types (missing `heldBalance`, `debtBalance`, 8 ledger categories, `pan`/`panMasked`, and the bank-only approval chain). *(Do not edit frontend code during this pre-integration phase.)*
 
 ---
 

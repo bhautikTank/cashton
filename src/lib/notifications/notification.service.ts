@@ -948,6 +948,23 @@ export async function alertAdminNeedsCampaignRule(params: {
   });
 }
 
+export async function alertAdminPayoutSlaBreach(params: {
+  payoutId: string;
+  userId: string;
+  amount: string;
+  status: string;
+  ageHours: number;
+  slaHours: number;
+}) {
+  return dispatchIdempotentNotification({
+    userId: null,
+    type: "ADMIN_ALERT_PAYOUT_SLA_BREACH",
+    referenceId: `payout-sla:${params.payoutId}:${params.status}`,
+    subject: `[Admin Alert] Payout SLA breach (${params.status}, ${params.ageHours}h): INR ${params.amount}`,
+    data: params,
+  });
+}
+
 export async function sendAdminTestAlert(params: {
   triggeredByEmail: string;
   referenceId: string;

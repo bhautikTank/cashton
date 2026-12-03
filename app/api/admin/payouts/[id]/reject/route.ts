@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { requireAdmin } from "@/src/lib/auth/rbac";
 import { adminRejectPayoutSchema } from "@/src/lib/validations/payout.schema";
-import { rejectPayout, PayoutServiceError } from "@/src/modules/payout/payout.service";
-
-const uuidSchema = z.string().uuid();
+import { rejectPayout } from "@/src/modules/payout/payout.service";
+import {
+  handlePayoutRouteError,
+  parseJsonBodySafe,
+  validateUuidParam,
+} from "@/src/modules/payout/payout-route.helpers";
 
 export async function POST(
   request: Request,
@@ -16,22 +18,13 @@ export async function POST(
   }
 
   const { id: payoutId } = await context.params;
-  if (!payoutId || !uuidSchema.safeParse(payoutId).success) {
-    return NextResponse.json(
-      { success: false, message: "Valid Payout UUID is required" },
-      { status: 400 }
-    );
-  }
+  const badId = validateUuidParam(payoutId, "Payout");
+  if (badId) return badId;
 
-  const body = await request.json().catch(() => null);
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return NextResponse.json(
-      { success: false, message: "Invalid JSON request body" },
-      { status: 400 }
-    );
-  }
+  const bodyRes = await parseJsonBodySafe(request);
+  if (!bodyRes.ok) return bodyRes.response;
 
-  const parsed = adminRejectPayoutSchema.safeParse(body);
+  const parsed = adminRejectPayoutSchema.safeParse(bodyRes.data);
   if (!parsed.success) {
     return NextResponse.json(
       {
@@ -44,27 +37,22 @@ export async function POST(
   }
 
   try {
-    const adminId = authResult.data.profile.id;
-    const result = await rejectPayout(payoutId, adminId, parsed.data.reason);
+    const result = await rejectPayout(
+      payoutId,
+      authResult.data.profile.id,
+      parsed.data.reason,
+      parsed.data.reasonCode
+    );
     return NextResponse.json({
       success: true,
       message: `Payout ${payoutId} marked as REJECTED and funds refunded to user wallet`,
       data: result,
     });
-  } catch (err: unknown) {
-    if (err instanceof PayoutServiceError) {
-      return NextResponse.json(
-        { success: false, code: err.code, message: err.message },
-        { status: err.statusCode }
-      );
-    }
-    console.error(`[AdminPayoutRejectAPI] Error rejecting payout ${payoutId}:`, err);
-    return NextResponse.json(
-      {
-        success: false,
-        message: "Failed to reject payout",
-      },
-      { status: 500 }
+  } catch (err) {
+    return handlePayoutRouteError(
+      err,
+      `[AdminPayoutRejectAPI] ${payoutId}:`,
+      "Failed to reject payout"
     );
   }
 }

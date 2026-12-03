@@ -1,10 +1,16 @@
+import crypto from "crypto";
 import { prisma, INTERACTIVE_TX_OPTIONS } from "@/src/lib/prisma";
 import { Prisma } from "@/src/generated/prisma/client";
-import type { PayoutStatus } from "@/src/generated/prisma/client";
+import type { PayoutRejectionReason, PayoutStatus } from "@/src/generated/prisma/client";
 import {
+  computeBankAccountBlindIndex,
+  computePanBlindIndex,
   encryptSensitive,
   decryptSensitive,
+  getActiveEncryptionKeyVersion,
+  isEncryptedPayload,
   maskAccountNumber,
+  maskPan,
   maskUpiId,
 } from "@/src/lib/security/encryption";
 import type {
@@ -12,13 +18,21 @@ import type {
   WithdrawalRequestInput,
   PayoutQueryInput,
   PayoutCallbackInput,
+  AdminPayoutDetailsQueryInput,
+  AdminPayoutDetailsRejectInput,
+  AdminExportPayoutsInput,
 } from "@/src/lib/validations/payout.schema";
 import {
   MIN_WITHDRAWAL_AMOUNT,
   MAX_WITHDRAWAL_AMOUNT,
 } from "@/src/lib/validations/payout.schema";
-import { debitWallet } from "@/src/modules/wallet/wallet.service";
+import { debitWallet, restoreWalletForPayoutReversal } from "@/src/modules/wallet/wallet.service";
 import { manualPayoutProvider } from "./providers/manual.provider";
+import { generatePayoutExportCsv, type PayoutCsvRow } from "./payout-csv.service";
+import {
+  getPayoutDetailsCooldownHours,
+  isLegacyUpiEnabled,
+} from "./payout.config";
 import {
   alertAdminLargeWithdrawal,
   getAdminLargeWithdrawalThreshold,
@@ -43,16 +57,20 @@ export class PayoutServiceError extends Error {
 
 /**
  * Explicit state transition matrix for PayoutStatus.
- * Enforces lifecycle guarantees:
- * PENDING -> PROCESSING -> PAID
- * PENDING -> REJECTED
- * PROCESSING -> REJECTED
- * PROCESSING -> FAILED
- * Terminal states (PAID, FAILED, REJECTED) cannot transition again.
+ * New bank-transfer-only workflow:
+ *   PENDING_VERIFICATION -> UNDER_VERIFICATION -> VERIFIED -> APPROVED -> CONFIRMED | FAILED
+ *   (REJECTED allowed prior to settlement from any non-terminal state)
+ * Legacy states (PENDING, PROCESSING, PAID) remain mapped additively for backward compatibility.
+ * Terminal states (CONFIRMED, PAID, FAILED, REJECTED) cannot transition again.
  */
 export const VALID_PAYOUT_TRANSITIONS: Record<PayoutStatus, PayoutStatus[]> = {
-  PENDING: ["PROCESSING", "REJECTED"],
-  PROCESSING: ["PAID", "FAILED", "REJECTED"],
+  PENDING_VERIFICATION: ["UNDER_VERIFICATION", "VERIFIED", "REJECTED"],
+  UNDER_VERIFICATION: ["VERIFIED", "REJECTED"],
+  VERIFIED: ["APPROVED", "REJECTED"],
+  APPROVED: ["CONFIRMED", "FAILED", "REJECTED"],
+  PENDING: ["UNDER_VERIFICATION", "VERIFIED", "PROCESSING", "REJECTED"],
+  PROCESSING: ["PAID", "CONFIRMED", "FAILED", "REJECTED"],
+  CONFIRMED: [],
   PAID: [],
   FAILED: [],
   REJECTED: [],
@@ -71,31 +89,135 @@ export function validatePayoutTransition(current: PayoutStatus, next: PayoutStat
 
 export interface SanitizedPayoutDetails {
   id: string;
+  userId?: string;
   payoutMethod: "BANK" | "UPI";
   accountHolderName: string | null;
   accountNumberMasked: string | null;
   accountNumberLast4: string | null;
   ifscCode: string | null;
   bankName: string | null;
-  upiId: string | null; // Masked value for display
-  upiIdMasked: string | null; // Masked representation
+  panMasked: string | null;
+  panLast4: string | null;
+  upiId: string | null;
+  upiIdMasked: string | null;
   status: "PENDING" | "VERIFIED" | "REJECTED";
+  rejectionReasonCode: PayoutRejectionReason | null;
+  rejectionReasonDetails: string | null;
+  verifiedByAdminId: string | null;
+  verifiedAt: Date | null;
+  bankDetailsUpdatedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 function decryptIfEncrypted(value: string | null | undefined): string | null {
   if (!value) return null;
-  const parts = value.split(":");
-  if (parts.length === 3) {
+  if (isEncryptedPayload(value)) {
     try {
       return decryptSensitive(value);
     } catch {
-      // Never leak raw ciphertext on decryption failure
       return null;
     }
   }
   return value;
+}
+
+function assertNoActiveBankCooldown(details: {
+  bankDetailsUpdatedAt: Date | null;
+  createdAt: Date;
+}): void {
+  const cooldownHours = getPayoutDetailsCooldownHours();
+  if (cooldownHours <= 0) return;
+
+  const changedAt = details.bankDetailsUpdatedAt ?? details.createdAt;
+  const cooldownEndsAt = new Date(changedAt.getTime() + cooldownHours * 3600 * 1000);
+  const now = new Date();
+  if (now < cooldownEndsAt) {
+    const remainingMinutes = Math.ceil((cooldownEndsAt.getTime() - now.getTime()) / 60000);
+    throw new PayoutServiceError(
+      `Bank details changed recently. Blocked during ${cooldownHours}h cooldown (${remainingMinutes} minutes remaining).`,
+      "COOLDOWN_ACTIVE",
+      409
+    );
+  }
+}
+
+function assertCheckerDistinctFromApprover(
+  payout: {
+    approvedByAdminId: string | null;
+  },
+  actorAdminId: string,
+  verb: string
+): void {
+  if (payout.approvedByAdminId && payout.approvedByAdminId === actorAdminId) {
+    throw new PayoutServiceError(
+      `Maker-checker violation: the admin who approved this payout cannot ${verb} settlement`,
+      "MAKER_CHECKER_VIOLATION",
+      403
+    );
+  }
+}
+
+function formatSanitizedPayoutDetails(
+  details: {
+    id: string;
+    userId: string;
+    payoutMethod: "BANK" | "UPI";
+    accountHolderName: string | null;
+    accountNumberLast4: string | null;
+    ifscCode: string | null;
+    bankName: string | null;
+    panLast4: string | null;
+    upiId: string | null;
+    status: "PENDING" | "VERIFIED" | "REJECTED";
+    rejectionReasonCode: PayoutRejectionReason | null;
+    rejectionReasonDetails: string | null;
+    verifiedByAdminId: string | null;
+    verifiedAt: Date | null;
+    bankDetailsUpdatedAt: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+  },
+  plainAccountOverride?: string | null,
+  plainUpiOverride?: string | null
+): SanitizedPayoutDetails {
+  const decryptedUpi = plainUpiOverride ?? decryptIfEncrypted(details.upiId);
+  const maskedUpi = decryptedUpi ? maskUpiId(decryptedUpi) : null;
+
+  return {
+    id: details.id,
+    userId: details.userId,
+    payoutMethod: details.payoutMethod,
+    accountHolderName: details.accountHolderName,
+    accountNumberMasked: details.accountNumberLast4
+      ? maskAccountNumber(plainAccountOverride || details.accountNumberLast4)
+      : null,
+    accountNumberLast4: details.accountNumberLast4,
+    ifscCode: details.ifscCode,
+    bankName: details.bankName,
+    panMasked: details.panLast4 ? maskPan(details.panLast4) : null,
+    panLast4: details.panLast4,
+    upiId: maskedUpi,
+    upiIdMasked: maskedUpi,
+    status: details.status,
+    rejectionReasonCode: details.rejectionReasonCode,
+    rejectionReasonDetails: details.rejectionReasonDetails,
+    verifiedByAdminId: details.verifiedByAdminId,
+    verifiedAt: details.verifiedAt,
+    bankDetailsUpdatedAt: details.bankDetailsUpdatedAt,
+    createdAt: details.createdAt,
+    updatedAt: details.updatedAt,
+  };
+}
+
+function assertNotSelfAction(ownerUserId: string, actorAdminId: string, verb: string): void {
+  if (ownerUserId === actorAdminId) {
+    throw new PayoutServiceError(
+      `Administrators cannot ${verb} their own payout records`,
+      "SELF_ACTION_FORBIDDEN",
+      403
+    );
+  }
 }
 
 export async function getPayoutDetails(
@@ -104,145 +226,309 @@ export async function getPayoutDetails(
   const details = await prisma.payoutDetails.findUnique({
     where: { userId },
   });
-
-  if (!details) {
-    return null;
-  }
-
-  const decryptedUpi = decryptIfEncrypted(details.upiId);
-  const maskedUpi = decryptedUpi ? maskUpiId(decryptedUpi) : null;
-
-  return {
-    id: details.id,
-    payoutMethod: details.payoutMethod,
-    accountHolderName: details.accountHolderName,
-    accountNumberMasked: details.accountNumberLast4
-      ? maskAccountNumber(details.accountNumberLast4)
-      : null,
-    accountNumberLast4: details.accountNumberLast4,
-    ifscCode: details.ifscCode,
-    bankName: details.bankName,
-    upiId: maskedUpi,
-    upiIdMasked: maskedUpi,
-    status: details.status,
-    createdAt: details.createdAt,
-    updatedAt: details.updatedAt,
-  };
+  if (!details) return null;
+  return formatSanitizedPayoutDetails(details);
 }
 
 export async function savePayoutDetails(
   userId: string,
   input: PayoutDetailsInput
 ): Promise<SanitizedPayoutDetails> {
+  if (input.payoutMethod === "UPI" && !isLegacyUpiEnabled()) {
+    throw new PayoutServiceError(
+      "UPI payouts are deprecated. Please configure bank transfer details with PAN.",
+      "LEGACY_UPI_DISABLED",
+      400
+    );
+  }
+
   let encryptedAccountNumber: string | null = null;
+  let bankAccountHash: string | null = null;
   let accountNumberLast4: string | null = null;
+  let encryptedPan: string | null = null;
+  let panHash: string | null = null;
+  let panLast4: string | null = null;
   let encryptedUpiId: string | null = null;
+  const encryptionKeyVersion = getActiveEncryptionKeyVersion();
 
-  if (input.payoutMethod === "BANK" && input.accountNumber) {
-    encryptedAccountNumber = encryptSensitive(input.accountNumber);
-    accountNumberLast4 = input.accountNumber.slice(-4);
-  }
-
-  if (input.payoutMethod === "UPI" && input.upiId) {
-    encryptedUpiId = encryptSensitive(input.upiId);
-  }
-
-  // Wrap in transaction: serialize against withdrawal creation via Wallet row lock and
-  // block editing payout details while any withdrawal is actively PENDING or PROCESSING.
-  const updated = await prisma.$transaction(async (tx) => {
-    const wallet = await tx.wallet.findUnique({ where: { userId } });
-    if (wallet) {
-      await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${wallet.id} FOR UPDATE`;
+  if (input.payoutMethod === "BANK") {
+    if (input.accountNumber) {
+      encryptedAccountNumber = encryptSensitive(input.accountNumber, encryptionKeyVersion);
+      accountNumberLast4 = input.accountNumber.slice(-4);
+      if (input.ifscCode) {
+        bankAccountHash = computeBankAccountBlindIndex(input.ifscCode, input.accountNumber);
+      }
     }
+    if (input.pan) {
+      encryptedPan = encryptSensitive(input.pan, encryptionKeyVersion);
+      panHash = computePanBlindIndex(input.pan);
+      panLast4 = input.pan.slice(-4).toUpperCase();
+    }
+  } else if (input.payoutMethod === "UPI" && input.upiId) {
+    encryptedUpiId = encryptSensitive(input.upiId, encryptionKeyVersion);
+  }
 
-    const activePayouts = await tx.payout.count({
-      where: {
-        userId,
-        status: { in: ["PENDING", "PROCESSING"] },
-      },
-    });
-    if (activePayouts > 0) {
+  const now = new Date();
+
+  let updated;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      const wallet = await tx.wallet.findUnique({ where: { userId } });
+      if (wallet) {
+        await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${wallet.id} FOR UPDATE`;
+      }
+
+      const activePayouts = await tx.payout.count({
+        where: {
+          userId,
+          status: {
+            in: [
+              "PENDING",
+              "PROCESSING",
+              "PENDING_VERIFICATION",
+              "UNDER_VERIFICATION",
+              "VERIFIED",
+              "APPROVED",
+            ],
+          },
+        },
+      });
+      if (activePayouts > 0) {
+        throw new PayoutServiceError(
+          "Cannot modify payout details while an active withdrawal request is in progress",
+          "ACTIVE_PAYOUT_BLOCKS_DETAILS_UPDATE",
+          409
+        );
+      }
+
+      const duplicateFilters: Prisma.PayoutDetailsWhereInput[] = [];
+      if (bankAccountHash) duplicateFilters.push({ bankAccountHash });
+      if (panHash) duplicateFilters.push({ panHash });
+
+      if (duplicateFilters.length > 0) {
+        const duplicate = await tx.payoutDetails.findFirst({
+          where: {
+            userId: { not: userId },
+            OR: duplicateFilters,
+          },
+          select: { id: true },
+        });
+        if (duplicate) {
+          throw new PayoutServiceError(
+            "These bank account or PAN details are already registered to another account",
+            "DUPLICATE_ACCOUNT",
+            409
+          );
+        }
+      }
+
+      const methodFields =
+        input.payoutMethod === "BANK"
+          ? {
+              payoutMethod: "BANK" as const,
+              accountHolderName: input.accountHolderName ?? null,
+              encryptedAccountNumber,
+              bankAccountHash,
+              accountNumberLast4,
+              ifscCode: input.ifscCode ?? null,
+              bankName: input.bankName ?? null,
+              encryptedPan,
+              panHash,
+              panLast4,
+              upiId: null,
+              encryptionKeyVersion,
+            }
+          : {
+              payoutMethod: "UPI" as const,
+              accountHolderName: input.accountHolderName ?? null,
+              encryptedAccountNumber: null,
+              bankAccountHash: null,
+              accountNumberLast4: null,
+              ifscCode: null,
+              bankName: null,
+              encryptedPan: null,
+              panHash: null,
+              panLast4: null,
+              upiId: encryptedUpiId,
+              encryptionKeyVersion,
+            };
+
+      return tx.payoutDetails.upsert({
+        where: { userId },
+        create: {
+          userId,
+          ...methodFields,
+          status: "PENDING",
+          rejectionReasonCode: null,
+          rejectionReasonDetails: null,
+          verifiedByAdminId: null,
+          verifiedAt: null,
+          bankDetailsUpdatedAt: now,
+        },
+        update: {
+          ...methodFields,
+          status: "PENDING",
+          rejectionReasonCode: null,
+          rejectionReasonDetails: null,
+          verifiedByAdminId: null,
+          verifiedAt: null,
+          bankDetailsUpdatedAt: now,
+        },
+      });
+    }, INTERACTIVE_TX_OPTIONS);
+  } catch (err: unknown) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       throw new PayoutServiceError(
-        "Cannot modify payout details while a withdrawal request is PENDING or PROCESSING",
-        "ACTIVE_PAYOUT_BLOCKS_DETAILS_UPDATE",
+        "These bank account or PAN details are already registered to another account",
+        "DUPLICATE_ACCOUNT",
         409
       );
     }
+    throw err;
+  }
 
-    const methodFields =
-      input.payoutMethod === "BANK"
-        ? {
-            payoutMethod: "BANK" as const,
-            accountHolderName: input.accountHolderName ?? null,
-            encryptedAccountNumber,
-            accountNumberLast4,
-            ifscCode: input.ifscCode ?? null,
-            bankName: input.bankName ?? null,
-            upiId: null,
-          }
-        : {
-            payoutMethod: "UPI" as const,
-            accountHolderName: input.accountHolderName ?? null,
-            encryptedAccountNumber: null,
-            accountNumberLast4: null,
-            ifscCode: null,
-            bankName: null,
-            upiId: encryptedUpiId,
-          };
+  return formatSanitizedPayoutDetails(
+    updated,
+    input.accountNumber ?? null,
+    input.payoutMethod === "UPI" ? input.upiId ?? null : null
+  );
+}
 
-    // Verification status is always reset to PENDING when details are added or modified
-    return tx.payoutDetails.upsert({
-      where: { userId },
-      create: {
-        userId,
-        ...methodFields,
-        status: "PENDING",
+/**
+ * Admin: List user PayoutDetails for KYC verification review.
+ */
+export async function listPayoutDetailsForAdmin(query: AdminPayoutDetailsQueryInput) {
+  const where: Prisma.PayoutDetailsWhereInput = {};
+  if (query.status) where.status = query.status;
+
+  const page = query.page || 1;
+  const limit = query.limit || 20;
+  const skip = (page - 1) * limit;
+
+  const [total, rows] = await Promise.all([
+    prisma.payoutDetails.count({ where }),
+    prisma.payoutDetails.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { updatedAt: "desc" },
+      include: {
+        user: { select: { id: true, name: true, email: true, mobileNumber: true } },
+        verifiedByAdmin: { select: { id: true, name: true, email: true } },
       },
-      update: {
-        ...methodFields,
-        status: "PENDING",
-      },
-    });
-  }, INTERACTIVE_TX_OPTIONS);
-
-  const decryptedUpi =
-    updated.payoutMethod === "UPI"
-      ? input.upiId || decryptIfEncrypted(updated.upiId)
-      : null;
-  const maskedUpi = decryptedUpi ? maskUpiId(decryptedUpi) : null;
+    }),
+  ]);
 
   return {
-    id: updated.id,
-    payoutMethod: updated.payoutMethod,
-    accountHolderName: updated.accountHolderName,
-    accountNumberMasked: updated.accountNumberLast4
-      ? maskAccountNumber(input.accountNumber || updated.accountNumberLast4)
-      : null,
-    accountNumberLast4: updated.accountNumberLast4,
-    ifscCode: updated.ifscCode,
-    bankName: updated.bankName,
-    upiId: maskedUpi,
-    upiIdMasked: maskedUpi,
-    status: updated.status,
-    createdAt: updated.createdAt,
-    updatedAt: updated.updatedAt,
+    payoutDetails: rows.map((d) => ({
+      ...formatSanitizedPayoutDetails(d),
+      user: d.user,
+      verifiedByAdmin: d.verifiedByAdmin,
+    })),
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
+    },
   };
 }
 
 /**
+ * Admin: Verify user's bank & PAN PayoutDetails (status -> VERIFIED).
+ * Deliberately preserves bankDetailsUpdatedAt so verification never resets cooldown.
+ */
+export async function verifyPayoutDetails(payoutDetailsId: string, adminId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "PayoutDetails" WHERE id = ${payoutDetailsId} FOR UPDATE`;
+    const existing = await tx.payoutDetails.findUnique({ where: { id: payoutDetailsId } });
+    if (!existing) {
+      throw new PayoutServiceError("Payout details record not found", "PAYOUT_DETAILS_NOT_FOUND", 404);
+    }
+    assertNotSelfAction(existing.userId, adminId, "verify");
+
+    if (existing.payoutMethod === "UPI" && !isLegacyUpiEnabled()) {
+      throw new PayoutServiceError(
+        "Legacy UPI payout details cannot be verified while UPI is disabled",
+        "LEGACY_UPI_DISABLED",
+        400
+      );
+    }
+
+    if (
+      existing.payoutMethod === "BANK" &&
+      (!existing.encryptedAccountNumber || !existing.ifscCode || !existing.encryptedPan)
+    ) {
+      throw new PayoutServiceError(
+        "Bank account number, IFSC code, and PAN are mandatory before verification",
+        "PAYOUT_DETAILS_INCOMPLETE",
+        400
+      );
+    }
+
+    const updated = await tx.payoutDetails.update({
+      where: { id: payoutDetailsId },
+      data: {
+        status: "VERIFIED",
+        rejectionReasonCode: null,
+        rejectionReasonDetails: null,
+        verifiedByAdminId: adminId,
+        verifiedAt: new Date(),
+      },
+    });
+
+    return formatSanitizedPayoutDetails(updated);
+  }, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
+ * Admin: Reject user's PayoutDetails with structured PayoutRejectionReason enum.
+ */
+export async function rejectPayoutDetails(
+  payoutDetailsId: string,
+  adminId: string,
+  input: AdminPayoutDetailsRejectInput
+) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "PayoutDetails" WHERE id = ${payoutDetailsId} FOR UPDATE`;
+    const existing = await tx.payoutDetails.findUnique({ where: { id: payoutDetailsId } });
+    if (!existing) {
+      throw new PayoutServiceError("Payout details record not found", "PAYOUT_DETAILS_NOT_FOUND", 404);
+    }
+    assertNotSelfAction(existing.userId, adminId, "reject");
+
+    const updated = await tx.payoutDetails.update({
+      where: { id: payoutDetailsId },
+      data: {
+        status: "REJECTED",
+        rejectionReasonCode: input.reasonCode,
+        rejectionReasonDetails: input.reasonDetails ?? null,
+        verifiedByAdminId: adminId,
+        verifiedAt: new Date(),
+      },
+    });
+
+    return formatSanitizedPayoutDetails(updated);
+  }, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
  * Creates a withdrawal request.
- * 1. Validates monetary format, precision (<= 2 decimal places), minimum (₹250.00) and maximum (₹1,000,000.00) thresholds.
- * 2. Enforces that user's PayoutDetails status must be exactly VERIFIED and payoutMethod matches if specified.
- * 3. Enforces that user has no outstanding debtBalance (> 0).
- * 4. Checks availableBalance under exclusive row lock (SELECT ... FOR UPDATE).
- * 5. Atomically debits availableBalance inside the same transaction that creates the Payout row (status PENDING).
- * 6. Enforces stable request-level idempotency and protects against cross-account key collisions & payload mismatches.
- * 7. Links the debit WalletTransaction to the Payout record.
+ * Debits Wallet immediately inside an interactive transaction under Wallet row lock
+ * and records Payout in initial PENDING_VERIFICATION status.
  */
 export async function createWithdrawalRequest(params: {
   userId: string;
   input: WithdrawalRequestInput;
 }) {
+  if (params.input.payoutMethod === "UPI" && !isLegacyUpiEnabled()) {
+    throw new PayoutServiceError(
+      "UPI withdrawals are deprecated. Only bank transfer payouts are supported.",
+      "LEGACY_UPI_DISABLED",
+      400
+    );
+  }
+
   let amount: Prisma.Decimal;
   try {
     amount = new Prisma.Decimal(params.input.amount);
@@ -273,39 +559,7 @@ export async function createWithdrawalRequest(params: {
     );
   }
 
-  // 1. Verify PayoutDetails status
-  const payoutDetails = await prisma.payoutDetails.findUnique({
-    where: { userId: params.userId },
-  });
-
-  if (!payoutDetails) {
-    throw new PayoutServiceError(
-      "No payout details configured. Please add payout details first.",
-      "PAYOUT_DETAILS_MISSING",
-      400
-    );
-  }
-
-  if (payoutDetails.status !== "VERIFIED") {
-    throw new PayoutServiceError(
-      `Payout details must be VERIFIED before requesting a withdrawal (current status: ${payoutDetails.status})`,
-      "PAYOUT_DETAILS_NOT_VERIFIED",
-      400
-    );
-  }
-
-  if (
-    params.input.payoutMethod &&
-    params.input.payoutMethod !== payoutDetails.payoutMethod
-  ) {
-    throw new PayoutServiceError(
-      `Requested payout method (${params.input.payoutMethod}) does not match verified payout details (${payoutDetails.payoutMethod})`,
-      "PAYOUT_METHOD_MISMATCH",
-      400
-    );
-  }
-
-  // 2. Upfront Idempotency Check with User Ownership & Payload Verification
+  // Upfront Idempotency Check
   const existingPayout = await prisma.payout.findUnique({
     where: { idempotencyKey: params.input.idempotencyKey },
     include: { transactions: true },
@@ -325,29 +579,19 @@ export async function createWithdrawalRequest(params: {
         409
       );
     }
-    return {
-      payout: existingPayout,
-      isDuplicate: true,
-    };
+    return { payout: existingPayout, isDuplicate: true };
   }
 
-  // 2. Atomic Debit & Payout Creation in Transaction (re-reads PayoutDetails under lock to eliminate TOCTOU)
   try {
     const txResult = await prisma.$transaction(async (tx) => {
-      // Acquire exclusive row lock on wallet
-      const wallet = await tx.wallet.findUnique({
-        where: { userId: params.userId },
-      });
+      const wallet = await tx.wallet.findUnique({ where: { userId: params.userId } });
       if (!wallet) {
         throw new PayoutServiceError("User wallet not found", "WALLET_NOT_FOUND", 404);
       }
       await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${wallet.id} FOR UPDATE`;
 
-      const lockedWallet = await tx.wallet.findUniqueOrThrow({
-        where: { id: wallet.id },
-      });
+      const lockedWallet = await tx.wallet.findUniqueOrThrow({ where: { id: wallet.id } });
 
-      // Re-check idempotency under transaction lock
       const lockedExisting = await tx.payout.findUnique({
         where: { idempotencyKey: params.input.idempotencyKey },
         include: { transactions: true },
@@ -367,13 +611,21 @@ export async function createWithdrawalRequest(params: {
             409
           );
         }
-        return {
-          payout: lockedExisting,
-          isDuplicate: true,
-        };
+        return { payout: lockedExisting, isDuplicate: true };
       }
 
-      // Re-verify PayoutDetails inside the transaction under Wallet lock (prevents TOCTOU with savePayoutDetails)
+      const user = await tx.user.findUnique({
+        where: { id: params.userId },
+        select: { id: true, name: true, email: true, mobileNumber: true },
+      });
+      if (!user || !user.name?.trim() || !user.email?.trim() || !user.mobileNumber?.trim()) {
+        throw new PayoutServiceError(
+          "Full name, email, and verified mobile number are required before requesting a withdrawal",
+          "PROFILE_INCOMPLETE",
+          400
+        );
+      }
+
       const lockedPayoutDetails = await tx.payoutDetails.findUnique({
         where: { userId: params.userId },
       });
@@ -384,6 +636,15 @@ export async function createWithdrawalRequest(params: {
           400
         );
       }
+
+      if (lockedPayoutDetails.payoutMethod === "UPI" && !isLegacyUpiEnabled()) {
+        throw new PayoutServiceError(
+          "Legacy UPI payout details cannot be used while UPI is disabled. Please update bank details.",
+          "LEGACY_UPI_DISABLED",
+          400
+        );
+      }
+
       if (
         params.input.payoutMethod &&
         params.input.payoutMethod !== lockedPayoutDetails.payoutMethod
@@ -395,6 +656,22 @@ export async function createWithdrawalRequest(params: {
         );
       }
 
+      if (
+        lockedPayoutDetails.payoutMethod === "BANK" &&
+        (!lockedPayoutDetails.encryptedAccountNumber ||
+          !lockedPayoutDetails.ifscCode ||
+          !lockedPayoutDetails.encryptedPan)
+      ) {
+        throw new PayoutServiceError(
+          "Complete bank account number, IFSC code, and PAN are required for bank withdrawal",
+          "PAYOUT_DETAILS_INCOMPLETE",
+          400
+        );
+      }
+
+      // AUD-10b: Fail fast before wallet debit if bank details were recently modified
+      assertNoActiveBankCooldown(lockedPayoutDetails);
+
       const decryptedUpi = decryptIfEncrypted(lockedPayoutDetails.upiId);
       const destinationMasked =
         lockedPayoutDetails.payoutMethod === "UPI"
@@ -403,7 +680,6 @@ export async function createWithdrawalRequest(params: {
             : "UPI"
           : `${lockedPayoutDetails.bankName || "Bank"} ****${lockedPayoutDetails.accountNumberLast4 || ""}`;
 
-      // Guard: Block withdrawals when debtBalance > 0
       if (lockedWallet.debtBalance.greaterThan(0)) {
         throw new PayoutServiceError(
           `Cannot withdraw while an outstanding debt balance exists (₹${lockedWallet.debtBalance.toFixed(2)}). Outstanding debts must be settled first.`,
@@ -412,7 +688,6 @@ export async function createWithdrawalRequest(params: {
         );
       }
 
-      // Guard: Check available balance under lock
       if (lockedWallet.availableBalance.lessThan(amount)) {
         throw new PayoutServiceError(
           `Insufficient withdrawable balance (Available: ₹${lockedWallet.availableBalance.toFixed(2)}, Requested: ₹${amount.toFixed(2)})`,
@@ -421,7 +696,6 @@ export async function createWithdrawalRequest(params: {
         );
       }
 
-      // Atomic debit via hardened debitWallet helper
       const debitTx = await debitWallet({
         userId: params.userId,
         amount,
@@ -431,30 +705,26 @@ export async function createWithdrawalRequest(params: {
         tx,
       });
 
-      // Create Payout in PENDING status
       const payout = await tx.payout.create({
         data: {
           userId: params.userId,
           walletId: wallet.id,
           amount,
-          status: "PENDING",
+          status: "PENDING_VERIFICATION",
           payoutMethod: lockedPayoutDetails.payoutMethod,
           destinationMasked,
+          panLast4: lockedPayoutDetails.panLast4,
           provider: "MANUAL",
           idempotencyKey: params.input.idempotencyKey,
         },
       });
 
-      // Link the debit WalletTransaction to this Payout
       await tx.walletTransaction.update({
         where: { id: debitTx.id },
         data: { payoutId: payout.id },
       });
 
-      return {
-        payout,
-        isDuplicate: false,
-      };
+      return { payout, isDuplicate: false };
     }, INTERACTIVE_TX_OPTIONS);
 
     if (!txResult.isDuplicate) {
@@ -481,7 +751,6 @@ export async function createWithdrawalRequest(params: {
 
     return txResult;
   } catch (err: unknown) {
-    // Handle concurrent race hitting unique constraint on Payout.idempotencyKey or WalletTransaction.idempotencyKey
     if (err instanceof Error) {
       if (err.message === "Transaction idempotency key belongs to another wallet") {
         throw new PayoutServiceError(
@@ -498,10 +767,7 @@ export async function createWithdrawalRequest(params: {
         );
       }
     }
-    if (
-      err instanceof Prisma.PrismaClientKnownRequestError &&
-      err.code === "P2002"
-    ) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       const concurrentPayout = await prisma.payout.findUnique({
         where: { idempotencyKey: params.input.idempotencyKey },
         include: { transactions: true },
@@ -521,10 +787,7 @@ export async function createWithdrawalRequest(params: {
             409
           );
         }
-        return {
-          payout: concurrentPayout,
-          isDuplicate: true,
-        };
+        return { payout: concurrentPayout, isDuplicate: true };
       }
     }
     throw err;
@@ -532,25 +795,73 @@ export async function createWithdrawalRequest(params: {
 }
 
 /**
- * Admin marks payout as approved -> transitions PENDING to PROCESSING.
+ * Step A (Verification Claim): PENDING_VERIFICATION -> UNDER_VERIFICATION
+ */
+export async function startPayoutVerification(payoutId: string, adminId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
+    const payout = await tx.payout.findUnique({ where: { id: payoutId } });
+    if (!payout) {
+      throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
+    }
+    assertNotSelfAction(payout.userId, adminId, "verify");
+    validatePayoutTransition(payout.status, "UNDER_VERIFICATION");
+
+    return tx.payout.update({
+      where: { id: payoutId },
+      data: {
+        status: "UNDER_VERIFICATION",
+        verifiedByAdminId: adminId,
+      },
+    });
+  }, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
+ * Step B (Verification Complete): PENDING_VERIFICATION | UNDER_VERIFICATION -> VERIFIED
+ */
+export async function verifyPayout(payoutId: string, adminId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
+    const payout = await tx.payout.findUnique({ where: { id: payoutId } });
+    if (!payout) {
+      throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
+    }
+    assertNotSelfAction(payout.userId, adminId, "verify");
+    validatePayoutTransition(payout.status, "VERIFIED");
+
+    const details = await tx.payoutDetails.findUnique({ where: { userId: payout.userId } });
+    if (!details || details.status !== "VERIFIED") {
+      throw new PayoutServiceError(
+        "User payout details must be VERIFIED prior to verifying payout",
+        "PAYOUT_DETAILS_NOT_VERIFIED",
+        400
+      );
+    }
+
+    return tx.payout.update({
+      where: { id: payoutId },
+      data: {
+        status: "VERIFIED",
+        verifiedByAdminId: adminId,
+        verifiedAt: new Date(),
+      },
+    });
+  }, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
+ * Maker Approval: VERIFIED -> APPROVED (enforces bank-details cooldown window).
+ * Also supports legacy PENDING -> PROCESSING for historical compatibility.
  */
 export async function approvePayout(payoutId: string, adminId: string) {
   const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
-    const payout = await tx.payout.findUnique({
-      where: { id: payoutId },
-    });
+    const payout = await tx.payout.findUnique({ where: { id: payoutId } });
     if (!payout) {
       throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
     }
-
-    if (payout.userId === adminId) {
-      throw new PayoutServiceError(
-        "Administrators cannot approve their own payout requests",
-        "SELF_ACTION_FORBIDDEN",
-        403
-      );
-    }
+    assertNotSelfAction(payout.userId, adminId, "approve");
 
     if (payout.provider.toUpperCase() !== "MANUAL") {
       throw new PayoutServiceError(
@@ -560,12 +871,10 @@ export async function approvePayout(payoutId: string, adminId: string) {
       );
     }
 
-    validatePayoutTransition(payout.status, "PROCESSING");
+    const targetStatus: PayoutStatus = payout.status === "PENDING" ? "PROCESSING" : "APPROVED";
+    validatePayoutTransition(payout.status, targetStatus);
 
-    // Re-verify PayoutDetails remains VERIFIED at approval time
-    const details = await tx.payoutDetails.findUnique({
-      where: { userId: payout.userId },
-    });
+    const details = await tx.payoutDetails.findUnique({ where: { userId: payout.userId } });
     if (!details || details.status !== "VERIFIED") {
       throw new PayoutServiceError(
         "User payout details are no longer VERIFIED",
@@ -574,26 +883,36 @@ export async function approvePayout(payoutId: string, adminId: string) {
       );
     }
 
+    if (details.payoutMethod === "UPI" && !isLegacyUpiEnabled()) {
+      throw new PayoutServiceError(
+        "Legacy UPI payout cannot be approved while UPI is disabled",
+        "LEGACY_UPI_DISABLED",
+        400
+      );
+    }
+
+    // Defense-in-depth cooldown check before approval
+    assertNoActiveBankCooldown(details);
+
     const initResult = await manualPayoutProvider.initiatePayout({
       payoutId: payout.id,
       userId: payout.userId,
       amount: payout.amount.toFixed(2),
-      destination: {
-        payoutMethod: payout.payoutMethod,
-      },
+      destination: { payoutMethod: payout.payoutMethod },
     });
 
-    const updated = await tx.payout.update({
+    const now = new Date();
+    return tx.payout.update({
       where: { id: payoutId },
       data: {
-        status: "PROCESSING",
+        status: targetStatus,
         providerReference: initResult.providerReference,
+        approvedByAdminId: adminId,
+        approvedAt: now,
         processedByAdminId: adminId,
-        processedAt: new Date(),
+        processedAt: now,
       },
     });
-
-    return updated;
   }, INTERACTIVE_TX_OPTIONS);
 
   await notifyWithdrawalApproved({
@@ -607,53 +926,313 @@ export async function approvePayout(payoutId: string, adminId: string) {
 }
 
 /**
- * Admin marks payout as successfully completed -> transitions PROCESSING to PAID.
- * Note: PENDING payouts cannot be completed directly; they must be approved into PROCESSING first.
+ * Authorized Bank CSV Export with row-level FOR UPDATE locking and atomic PayoutExportLog audit.
+ * Re-export is permitted on APPROVED payouts; every export increments exportCount and creates a PayoutExportLog.
+ */
+export async function exportApprovedPayoutsCsv(
+  adminId: string,
+  input: AdminExportPayoutsInput
+) {
+  return prisma.$transaction(async (tx) => {
+    const requestedIds = input.payoutIds ? [...new Set(input.payoutIds)].sort() : null;
+
+    // Acquire deterministic FOR UPDATE row locks inside transaction before building CSV
+    let lockedIds: string[];
+    if (requestedIds && requestedIds.length > 0) {
+      const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Payout"
+        WHERE id IN (${Prisma.join(requestedIds)})
+        ORDER BY id ASC
+        FOR UPDATE
+      `;
+      lockedIds = lockedRows.map((r) => r.id);
+      if (lockedIds.length !== requestedIds.length) {
+        throw new PayoutServiceError(
+          "One or more requested payout IDs were not found",
+          "PAYOUT_NOT_FOUND",
+          404
+        );
+      }
+    } else {
+      const lockedRows = input.onlyUnexported
+        ? await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM "Payout"
+            WHERE status = 'APPROVED' AND "exportedAt" IS NULL
+            ORDER BY id ASC
+            FOR UPDATE
+          `
+        : await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM "Payout"
+            WHERE status = 'APPROVED'
+            ORDER BY id ASC
+            FOR UPDATE
+          `;
+      lockedIds = lockedRows.map((r) => r.id);
+    }
+
+    if (lockedIds.length === 0) {
+      throw new PayoutServiceError(
+        "No APPROVED payouts eligible for CSV export",
+        "NO_EXPORTABLE_PAYOUTS",
+        404
+      );
+    }
+
+    const payouts = await tx.payout.findMany({
+      where: { id: { in: lockedIds } },
+      orderBy: { createdAt: "asc" },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            mobileNumber: true,
+            payoutDetails: true,
+          },
+        },
+      },
+    });
+
+    const batchCode = `EXP-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const now = new Date();
+    let totalAmount = new Prisma.Decimal("0.00");
+    const csvRows: PayoutCsvRow[] = [];
+    const reexportedIds: string[] = [];
+
+    for (const p of payouts) {
+      if (p.status !== "APPROVED") {
+        throw new PayoutServiceError(
+          `Payout ${p.id} is in status ${p.status}; only APPROVED payouts can be exported`,
+          "INVALID_EXPORT_STATE",
+          400
+        );
+      }
+      if (p.payoutMethod !== "BANK") {
+        throw new PayoutServiceError(
+          `Payout ${p.id} is non-BANK (${p.payoutMethod}) and cannot be included in bank export`,
+          "INVALID_EXPORT_METHOD",
+          400
+        );
+      }
+
+      if (p.exportCount > 0 || p.exportedAt !== null) {
+        reexportedIds.push(p.id);
+      }
+
+      const pd = p.user?.payoutDetails;
+      if (!pd || pd.status !== "VERIFIED" || !pd.encryptedAccountNumber || !pd.ifscCode || !pd.encryptedPan) {
+        throw new PayoutServiceError(
+          `Payout ${p.id} lacks verified encrypted bank/PAN details`,
+          "PAYOUT_DETAILS_INCOMPLETE",
+          400
+        );
+      }
+
+      const plainAccountNumber = decryptSensitive(pd.encryptedAccountNumber);
+      const plainPan = decryptSensitive(pd.encryptedPan);
+
+      totalAmount = totalAmount.plus(p.amount);
+      csvRows.push({
+        payoutId: p.id,
+        batchCode,
+        fullName: pd.accountHolderName || p.user.name || "",
+        email: p.user.email,
+        phone: p.user.mobileNumber || "",
+        bankAccountNumber: plainAccountNumber,
+        ifscCode: pd.ifscCode,
+        bankName: pd.bankName || "",
+        pan: plainPan,
+        amount: p.amount.toFixed(2),
+        currency: "INR",
+        approvedAt: (p.approvedAt ?? p.updatedAt).toISOString(),
+      });
+    }
+
+    if (reexportedIds.length > 0 && !input.force) {
+      throw new PayoutServiceError(
+        `${reexportedIds.length} payout(s) have already been exported previously. Pass force: true to confirm an audited re-export.`,
+        "REEXPORT_CONFIRMATION_REQUIRED",
+        409
+      );
+    }
+
+    const { csv, sha256 } = generatePayoutExportCsv(csvRows);
+    const orderedExportIds = payouts.map((p) => p.id);
+    const forcedReexport = reexportedIds.length > 0;
+    const auditNoteMarker = forcedReexport
+      ? `[FORCED_REEXPORT count=${reexportedIds.length} ids=${reexportedIds.join(",")}]`
+      : null;
+    const combinedNotes = [input.notes, auditNoteMarker].filter(Boolean).join(" | ") || null;
+
+    await tx.payout.updateMany({
+      where: { id: { in: orderedExportIds } },
+      data: {
+        exportedAt: now,
+        exportedByAdminId: adminId,
+        exportBatchId: batchCode,
+        exportCount: { increment: 1 },
+      },
+    });
+
+    const exportLog = await tx.payoutExportLog.create({
+      data: {
+        batchCode,
+        exportedByAdminId: adminId,
+        payoutIds: orderedExportIds,
+        rowCount: orderedExportIds.length,
+        totalAmount,
+        fileChecksum: sha256,
+        notes: combinedNotes,
+      },
+    });
+
+    return {
+      csv,
+      batchCode,
+      exportLogId: exportLog.id,
+      rowCount: exportLog.rowCount,
+      totalAmount: exportLog.totalAmount.toFixed(2),
+      checksum: sha256,
+      payoutIds: orderedExportIds,
+      exportedAt: now.toISOString(),
+      forcedReexport,
+      reexportedCount: reexportedIds.length,
+    };
+  }, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
+ * Checker Finance Confirmation: APPROVED -> CONFIRMED (requires non-empty unique UTR).
+ * Strictly enforces Maker-Checker at API + service + DB level: confirmedByAdminId !== approvedByAdminId.
+ */
+export async function confirmPayout(payoutId: string, checkerAdminId: string, utr: string) {
+  const cleanUtr = utr.trim();
+  if (!cleanUtr) {
+    throw new PayoutServiceError("UTR reference is mandatory for payout confirmation", "UTR_REQUIRED", 400);
+  }
+
+  let updated;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
+      const payout = await tx.payout.findUnique({ where: { id: payoutId } });
+      if (!payout) {
+        throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
+      }
+
+      assertNotSelfAction(payout.userId, checkerAdminId, "confirm");
+      assertCheckerDistinctFromApprover(payout, checkerAdminId, "confirm");
+
+      if (payout.provider.toUpperCase() !== "MANUAL") {
+        throw new PayoutServiceError(
+          `Payout is managed by external provider (${payout.provider})`,
+          "PROVIDER_MANAGED_PAYOUT",
+          400
+        );
+      }
+
+      validatePayoutTransition(payout.status, "CONFIRMED");
+
+      const now = new Date();
+      return tx.payout.update({
+        where: { id: payoutId },
+        data: {
+          status: "CONFIRMED",
+          utr: cleanUtr,
+          providerReference: cleanUtr,
+          confirmedByAdminId: checkerAdminId,
+          confirmedAt: now,
+          processedByAdminId: checkerAdminId,
+          processedAt: now,
+        },
+      });
+    }, INTERACTIVE_TX_OPTIONS);
+  } catch (err: unknown) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new PayoutServiceError(
+        `UTR '${cleanUtr}' has already been used to confirm another payout`,
+        "DUPLICATE_UTR",
+        409
+      );
+    }
+    throw err;
+  }
+
+  await notifyWithdrawalCompleted({
+    userId: updated.userId,
+    payoutId: updated.id,
+    amount: updated.amount.toFixed(2),
+    providerReference: updated.utr ?? updated.providerReference,
+  });
+
+  return updated;
+}
+
+/**
+ * Legacy completion helper preserved for backward-compatible routes; also enforces 2-actor maker-checker
+ * segregation (approvedByAdminId !== confirmedByAdminId) and duplicate-UTR P2002 error mapping.
  */
 export async function completePayout(
   payoutId: string,
   adminId: string,
   providerReference: string
 ) {
-  const updated = await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
-    const payout = await tx.payout.findUnique({
-      where: { id: payoutId },
-    });
-    if (!payout) {
-      throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
-    }
+  const cleanRef = providerReference.trim();
+  if (!/^[A-Za-z0-9\-_]{6,64}$/.test(cleanRef)) {
+    throw new PayoutServiceError(
+      "UTR / provider reference must be 6-64 alphanumeric characters, hyphens, or underscores",
+      "INVALID_UTR_FORMAT",
+      400
+    );
+  }
 
-    if (payout.userId === adminId) {
+  let updated;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
+      const payout = await tx.payout.findUnique({ where: { id: payoutId } });
+      if (!payout) {
+        throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
+      }
+      assertNotSelfAction(payout.userId, adminId, "complete");
+      assertCheckerDistinctFromApprover(payout, adminId, "complete");
+
+      if (payout.provider.toUpperCase() !== "MANUAL") {
+        throw new PayoutServiceError(
+          `Payout is managed by external provider (${payout.provider})`,
+          "PROVIDER_MANAGED_PAYOUT",
+          400
+        );
+      }
+
+      const nextStatus: PayoutStatus = payout.status === "APPROVED" ? "CONFIRMED" : "PAID";
+      validatePayoutTransition(payout.status, nextStatus);
+
+      const now = new Date();
+      return tx.payout.update({
+        where: { id: payoutId },
+        data: {
+          status: nextStatus,
+          utr: cleanRef,
+          providerReference: cleanRef,
+          confirmedByAdminId: adminId,
+          confirmedAt: now,
+          processedByAdminId: adminId,
+          processedAt: now,
+        },
+      });
+    }, INTERACTIVE_TX_OPTIONS);
+  } catch (err: unknown) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       throw new PayoutServiceError(
-        "Administrators cannot complete their own payout requests",
-        "SELF_ACTION_FORBIDDEN",
-        403
+        `UTR '${cleanRef}' has already been used to confirm another payout`,
+        "DUPLICATE_UTR",
+        409
       );
     }
-
-    if (payout.provider.toUpperCase() !== "MANUAL") {
-      throw new PayoutServiceError(
-        `Payout is managed by external provider (${payout.provider})`,
-        "PROVIDER_MANAGED_PAYOUT",
-        400
-      );
-    }
-
-    validatePayoutTransition(payout.status, "PAID");
-
-    const updated = await tx.payout.update({
-      where: { id: payoutId },
-      data: {
-        status: "PAID",
-        providerReference,
-        processedByAdminId: adminId,
-        processedAt: new Date(),
-      },
-    });
-
-    return updated;
-  }, INTERACTIVE_TX_OPTIONS);
+    throw err;
+  }
 
   await notifyWithdrawalCompleted({
     userId: updated.userId,
@@ -666,41 +1245,99 @@ export async function completePayout(
 }
 
 /**
- * Admin rejects payout -> transitions to REJECTED and credits back availableBalance
- * via a compensating WalletTransaction (type CREDIT, category PAYOUT_REFUND).
- * Enforces:
- * - PENDING -> REJECTED or PROCESSING -> REJECTED
- * - Never refund twice (checks if refund ledger entry already exists)
- * - Serialized under Payout and Wallet row locks
+ * Checker Finance Failure (APPROVED -> FAILED):
+ * Reuses shared atomic, idempotent restoreWalletForPayoutReversal() under Wallet FOR UPDATE lock.
+ * Safe and idempotent on repeated retries of an already-FAILED payout.
  */
-export async function rejectPayout(payoutId: string, adminId: string, reason: string) {
-  const updated = await prisma.$transaction(async (tx) => {
+export async function failPayout(
+  payoutId: string,
+  checkerAdminId: string,
+  reason: string,
+  reasonCode: PayoutRejectionReason = "BANK_TRANSFER_REJECTED"
+) {
+  const txOutcome = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
-    const payout = await tx.payout.findUnique({
-      where: { id: payoutId },
-    });
+    const payout = await tx.payout.findUnique({ where: { id: payoutId } });
     if (!payout) {
       throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
     }
+    assertNotSelfAction(payout.userId, checkerAdminId, "fail");
+    assertCheckerDistinctFromApprover(payout, checkerAdminId, "fail");
 
-    if (payout.userId === adminId) {
-      throw new PayoutServiceError(
-        "Administrators cannot reject their own payout requests",
-        "SELF_ACTION_FORBIDDEN",
-        403
-      );
+    if (payout.status === "FAILED") {
+      return { payout, isDuplicate: true };
     }
+
+    validatePayoutTransition(payout.status, "FAILED");
+
+    await restoreWalletForPayoutReversal({
+      tx,
+      walletId: payout.walletId,
+      payoutId: payout.id,
+      amount: payout.amount,
+      idempotencyKey: `payout_refund:${payout.id}`,
+      description: `Payout settlement failed (${reasonCode}): ${reason}`,
+    });
+
+    const now = new Date();
+    const updated = await tx.payout.update({
+      where: { id: payoutId },
+      data: {
+        status: "FAILED",
+        failureReason: reason,
+        rejectionReasonCode: reasonCode,
+        confirmedByAdminId: checkerAdminId,
+        confirmedAt: now,
+        processedByAdminId: checkerAdminId,
+        processedAt: now,
+      },
+    });
+
+    return { payout: updated, isDuplicate: false };
+  }, INTERACTIVE_TX_OPTIONS);
+
+  if (!txOutcome.isDuplicate) {
+    await notifyWithdrawalFailed({
+      userId: txOutcome.payout.userId,
+      payoutId: txOutcome.payout.id,
+      amount: txOutcome.payout.amount.toFixed(2),
+      reason: txOutcome.payout.failureReason,
+    });
+  }
+
+  return txOutcome;
+}
+
+/**
+ * Admin rejection (any pre-settlement non-terminal status -> REJECTED).
+ * Reuses shared atomic restoreWalletForPayoutReversal() helper.
+ */
+export async function rejectPayout(
+  payoutId: string,
+  adminId: string,
+  reason: string,
+  reasonCode: PayoutRejectionReason = "OTHER"
+) {
+  const updated = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payoutId} FOR UPDATE`;
+    const payout = await tx.payout.findUnique({ where: { id: payoutId } });
+    if (!payout) {
+      throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
+    }
+    assertNotSelfAction(payout.userId, adminId, "reject");
 
     validatePayoutTransition(payout.status, "REJECTED");
 
-    // Guard: Prevent double-refund if callback or prior operation already refunded
-    const existingRefund = await tx.walletTransaction.findFirst({
-      where: {
-        payoutId: payout.id,
-        category: "PAYOUT_REFUND",
-      },
+    const refundRes = await restoreWalletForPayoutReversal({
+      tx,
+      walletId: payout.walletId,
+      payoutId: payout.id,
+      amount: payout.amount,
+      idempotencyKey: `payout_refund:${payout.id}`,
+      description: `Withdrawal rejected (${reasonCode}): ${reason}`,
     });
-    if (existingRefund) {
+
+    if (refundRes.isDuplicate) {
       throw new PayoutServiceError(
         "Payout has already been refunded",
         "ALREADY_REFUNDED",
@@ -708,42 +1345,17 @@ export async function rejectPayout(payoutId: string, adminId: string, reason: st
       );
     }
 
-    // Row lock wallet for refund
-    await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${payout.walletId} FOR UPDATE`;
-
-    // 1. Update payout status
-    const updated = await tx.payout.update({
+    const now = new Date();
+    return tx.payout.update({
       where: { id: payoutId },
       data: {
         status: "REJECTED",
         failureReason: reason,
+        rejectionReasonCode: reasonCode,
         processedByAdminId: adminId,
-        processedAt: new Date(),
+        processedAt: now,
       },
     });
-
-    // 2. Compensating refund transaction per Decision 1
-    await tx.wallet.update({
-      where: { id: payout.walletId },
-      data: {
-        availableBalance: { increment: payout.amount },
-        balance: { increment: payout.amount },
-      },
-    });
-
-    await tx.walletTransaction.create({
-      data: {
-        walletId: payout.walletId,
-        payoutId: payout.id,
-        amount: payout.amount,
-        type: "CREDIT",
-        category: "PAYOUT_REFUND",
-        idempotencyKey: `payout_refund:${payout.id}`,
-        description: `Withdrawal rejected by administrator: ${reason}`,
-      },
-    });
-
-    return updated;
   }, INTERACTIVE_TX_OPTIONS);
 
   await notifyWithdrawalRejected({
@@ -757,11 +1369,8 @@ export async function rejectPayout(payoutId: string, adminId: string, reason: st
 }
 
 /**
- * Webhook/callback handler stub for future real external payout providers.
- * Enforces idempotency key: payout_callback:${payoutId}:${providerReferenceId}
- * before any status transition or balance mutation across all outcome branches.
- * Rejects MANUAL payouts and mismatched providers.
- * Guarantees that callback cannot double-refund an already rejected or refunded payout.
+ * External payout provider webhook callback stub.
+ * Reuses shared restoreWalletForPayoutReversal() on FAILED/REVERSED.
  */
 export async function handlePayoutCallback(
   provider: string,
@@ -772,14 +1381,11 @@ export async function handlePayoutCallback(
 
   const txOutcome = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${payload.payoutId} FOR UPDATE`;
-    const payout = await tx.payout.findUnique({
-      where: { id: payload.payoutId },
-    });
+    const payout = await tx.payout.findUnique({ where: { id: payload.payoutId } });
     if (!payout) {
       throw new PayoutServiceError("Payout not found", "PAYOUT_NOT_FOUND", 404);
     }
 
-    // Guard: Manual payouts must never be mutated via provider webhook callbacks
     if (payout.provider.toUpperCase() === "MANUAL") {
       throw new PayoutServiceError(
         "Manual payouts cannot be settled or modified via external webhook callbacks",
@@ -788,7 +1394,6 @@ export async function handlePayoutCallback(
       );
     }
 
-    // Guard: Callback provider must match the payout's assigned provider
     if (payout.provider.toUpperCase() !== upperProvider) {
       throw new PayoutServiceError(
         `Provider mismatch: callback arrived for ${upperProvider}, payout belongs to ${payout.provider}`,
@@ -797,7 +1402,6 @@ export async function handlePayoutCallback(
       );
     }
 
-    // Check explicit event idempotency key first before any transition or balance mutation
     const existingEventTx = await tx.walletTransaction.findUnique({
       where: { idempotencyKey: eventKey },
     });
@@ -806,7 +1410,7 @@ export async function handlePayoutCallback(
     }
 
     if (payload.status === "SUCCESS") {
-      if (payout.status === "PAID") {
+      if (payout.status === "PAID" || payout.status === "CONFIRMED") {
         if (payout.providerReference === payload.providerReferenceId) {
           return { isDuplicate: true, status: payout.status, notification: null };
         }
@@ -844,49 +1448,29 @@ export async function handlePayoutCallback(
         return { isDuplicate: true, status: payout.status, notification: null };
       }
 
-      // Guard: Check if compensating refund already exists for this payout
-      const existingRefund = await tx.walletTransaction.findFirst({
-        where: {
-          payoutId: payout.id,
-          category: "PAYOUT_REFUND",
-        },
-      });
-      if (existingRefund) {
-        return { isDuplicate: true, status: payout.status, notification: null };
-      }
-
       validatePayoutTransition(payout.status, "FAILED");
 
-      await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${payout.walletId} FOR UPDATE`;
+      const refundRes = await restoreWalletForPayoutReversal({
+        tx,
+        walletId: payout.walletId,
+        payoutId: payout.id,
+        amount: payout.amount,
+        idempotencyKey: eventKey,
+        description: `Payout failed (${upperProvider}): ${payload.failureReason || "Provider transaction declined"}`,
+      });
+
+      if (refundRes.isDuplicate) {
+        return { isDuplicate: true, status: payout.status, notification: null };
+      }
 
       const updated = await tx.payout.update({
         where: { id: payout.id },
         data: {
           status: "FAILED",
           failureReason: payload.failureReason || `Provider callback reported ${payload.status}`,
+          rejectionReasonCode: "BANK_TRANSFER_REJECTED",
           providerReference: payload.providerReferenceId,
           processedAt: new Date(),
-        },
-      });
-
-      // Compensating refund per Decision 1
-      await tx.wallet.update({
-        where: { id: payout.walletId },
-        data: {
-          availableBalance: { increment: payout.amount },
-          balance: { increment: payout.amount },
-        },
-      });
-
-      await tx.walletTransaction.create({
-        data: {
-          walletId: payout.walletId,
-          payoutId: payout.id,
-          amount: payout.amount,
-          type: "CREDIT",
-          category: "PAYOUT_REFUND",
-          idempotencyKey: eventKey,
-          description: `Payout failed (${upperProvider}): ${payload.failureReason || "Provider transaction declined"}`,
         },
       });
 
@@ -930,9 +1514,72 @@ export async function handlePayoutCallback(
   };
 }
 
+const ADMIN_PAYOUT_USER_SELECT = {
+  id: true,
+  name: true,
+  email: true,
+} as const;
+
+const ADMIN_PAYOUT_RELATIONS = {
+  user: { select: { id: true, name: true, email: true, mobileNumber: true } },
+  processedByAdmin: { select: ADMIN_PAYOUT_USER_SELECT },
+  verifiedByAdmin: { select: ADMIN_PAYOUT_USER_SELECT },
+  approvedByAdmin: { select: ADMIN_PAYOUT_USER_SELECT },
+  confirmedByAdmin: { select: ADMIN_PAYOUT_USER_SELECT },
+  exportedByAdmin: { select: ADMIN_PAYOUT_USER_SELECT },
+} as const;
+
+type AdminUserRef = { id: string; name: string | null; email: string } | null;
+
+type PayoutFormatInput = Prisma.PayoutGetPayload<Record<string, never>> & {
+  user?: { id: string; name: string | null; email: string; mobileNumber: string | null } | null;
+  processedByAdmin?: AdminUserRef;
+  verifiedByAdmin?: AdminUserRef;
+  approvedByAdmin?: AdminUserRef;
+  confirmedByAdmin?: AdminUserRef;
+  exportedByAdmin?: AdminUserRef;
+};
+
+function formatPayoutRecord(p: PayoutFormatInput, includeAdminDetails: boolean) {
+  return {
+    id: p.id,
+    userId: p.userId,
+    ...(includeAdminDetails ? { user: p.user ?? null } : {}),
+    amount: p.amount.toFixed(2),
+    status: p.status,
+    payoutMethod: p.payoutMethod,
+    destinationMasked: p.destinationMasked,
+    panMasked: p.panLast4 ? maskPan(p.panLast4) : null,
+    panLast4: p.panLast4,
+    provider: p.provider,
+    providerReference: p.providerReference,
+    utr: p.utr,
+    idempotencyKey: p.idempotencyKey,
+    failureReason: p.failureReason,
+    rejectionReasonCode: p.rejectionReasonCode,
+    ...(includeAdminDetails
+      ? {
+          processedByAdmin: p.processedByAdmin ?? null,
+          verifiedByAdmin: p.verifiedByAdmin ?? null,
+          approvedByAdmin: p.approvedByAdmin ?? null,
+          confirmedByAdmin: p.confirmedByAdmin ?? null,
+          exportedByAdmin: p.exportedByAdmin ?? null,
+        }
+      : {}),
+    verifiedAt: p.verifiedAt,
+    approvedAt: p.approvedAt,
+    confirmedAt: p.confirmedAt,
+    exportedAt: p.exportedAt,
+    exportBatchId: p.exportBatchId,
+    exportCount: p.exportCount,
+    processedAt: p.processedAt,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+}
+
 /**
- * List payouts with filters and pagination.
- * Only exposes admin user info when includeAdminDetails is explicitly true.
+ * List payouts with filters and pagination (never exposes raw PAN or bank account number).
  */
 export async function listPayouts(
   params: PayoutQueryInput & { includeAdminDetails?: boolean }
@@ -944,76 +1591,59 @@ export async function listPayouts(
   const page = params.page || 1;
   const limit = params.limit || 20;
   const skip = (page - 1) * limit;
+  const includeAdmin = Boolean(params.includeAdminDetails);
 
   const [total, payouts] = await Promise.all([
     prisma.payout.count({ where }),
-    prisma.payout.findMany({
-      where,
-      skip,
-      take: limit,
-      orderBy: { createdAt: "desc" },
-      include: params.includeAdminDetails
-        ? {
-            user: { select: { id: true, name: true, email: true } },
-            processedByAdmin: { select: { id: true, name: true, email: true } },
-          }
-        : undefined,
-    }),
+    includeAdmin
+      ? prisma.payout.findMany({
+          where,
+          skip,
+          take: limit,
+          orderBy: { createdAt: "desc" },
+          include: ADMIN_PAYOUT_RELATIONS,
+        })
+      : prisma.payout.findMany({
+          where,
+          skip,
+          take: limit,
+          orderBy: { createdAt: "desc" },
+        }),
   ]);
 
   return {
-    payouts: payouts.map((p) => ({
-      id: p.id,
-      userId: p.userId,
-      ...(params.includeAdminDetails && "user" in p ? { user: p.user } : {}),
-      amount: p.amount.toFixed(2),
-      status: p.status,
-      payoutMethod: p.payoutMethod,
-      destinationMasked: p.destinationMasked,
-      provider: p.provider,
-      providerReference: p.providerReference,
-      idempotencyKey: p.idempotencyKey,
-      failureReason: p.failureReason,
-      ...(params.includeAdminDetails && "processedByAdmin" in p
-        ? { processedByAdmin: p.processedByAdmin }
-        : {}),
-      processedAt: p.processedAt,
-      createdAt: p.createdAt,
-      updatedAt: p.updatedAt,
-    })),
+    payouts: payouts.map((p) => formatPayoutRecord(p as PayoutFormatInput, includeAdmin)),
     pagination: {
       total,
       page,
       limit,
-      totalPages: Math.ceil(total / limit),
+      totalPages: Math.ceil(total / limit) || 1,
     },
   };
 }
 
-/**
- * Get payout by ID with strict fail-closed user isolation check.
- */
 export async function getPayoutById(
   payoutId: string,
   requestingUserId?: string,
   isAdmin: boolean = false
 ) {
-  const p = await prisma.payout.findUnique({
-    where: { id: payoutId },
-    include: {
-      ...(isAdmin
-        ? {
-            user: { select: { id: true, name: true, email: true } },
-            processedByAdmin: { select: { id: true, name: true, email: true } },
-          }
-        : {}),
-      transactions: true,
-    },
-  });
+  const p = isAdmin
+    ? await prisma.payout.findUnique({
+        where: { id: payoutId },
+        include: {
+          ...ADMIN_PAYOUT_RELATIONS,
+          transactions: true,
+        },
+      })
+    : await prisma.payout.findUnique({
+        where: { id: payoutId },
+        include: {
+          transactions: true,
+        },
+      });
 
   if (!p) return null;
 
-  // Fail-closed user isolation: non-admin callers must supply matching requestingUserId
   if (!isAdmin && (!requestingUserId || p.userId !== requestingUserId)) {
     throw new PayoutServiceError(
       "Unauthorized to view this payout record",
@@ -1023,23 +1653,7 @@ export async function getPayoutById(
   }
 
   return {
-    id: p.id,
-    userId: p.userId,
-    ...(isAdmin && "user" in p ? { user: p.user } : {}),
-    amount: p.amount.toFixed(2),
-    status: p.status,
-    payoutMethod: p.payoutMethod,
-    destinationMasked: p.destinationMasked,
-    provider: p.provider,
-    providerReference: p.providerReference,
-    idempotencyKey: p.idempotencyKey,
-    failureReason: p.failureReason,
-    ...(isAdmin && "processedByAdmin" in p
-      ? { processedByAdmin: p.processedByAdmin }
-      : {}),
-    processedAt: p.processedAt,
-    createdAt: p.createdAt,
-    updatedAt: p.updatedAt,
+    ...formatPayoutRecord(p as PayoutFormatInput, isAdmin),
     transactions: p.transactions,
   };
 }

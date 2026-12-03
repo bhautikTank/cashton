@@ -84,11 +84,11 @@ export async function getWalletSummary(
       },
       _sum: { amount: true },
     }),
-    // Paid payouts (Phase 8 Payout records that reached terminal PAID state)
+    // Paid payouts (Phase 8 PAID + Step 2 bank-transfer CONFIRMED terminal states)
     prisma.payout.aggregate({
       where: {
         userId,
-        status: "PAID",
+        status: { in: ["PAID", "CONFIRMED"] },
       },
       _sum: { amount: true },
     }),
@@ -371,4 +371,67 @@ export async function debitWallet(params: {
     return executeInTx(params.tx);
   }
   return prisma.$transaction(executeInTx, INTERACTIVE_TX_OPTIONS);
+}
+
+/**
+ * Shared atomic, idempotent compensating wallet restoration for rejected/failed payouts.
+ * Acquires an exclusive FOR UPDATE lock on the Wallet row and verifies idempotency via both
+ * WalletTransaction(payoutId, category = PAYOUT_REFUND) and unique idempotencyKey.
+ */
+export async function restoreWalletForPayoutReversal(params: {
+  tx: Prisma.TransactionClient;
+  walletId: string;
+  payoutId: string;
+  amount: Prisma.Decimal | number | string;
+  idempotencyKey: string;
+  description: string;
+}) {
+  const decimalAmount = new Prisma.Decimal(params.amount);
+  if (!decimalAmount.isFinite() || decimalAmount.lessThanOrEqualTo(0)) {
+    throw new Error("Reversal restore amount must be greater than zero");
+  }
+
+  // Row lock Wallet first before checking/writing refund state
+  await params.tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${params.walletId} FOR UPDATE`;
+
+  const existingRefund = await params.tx.walletTransaction.findFirst({
+    where: {
+      OR: [
+        { payoutId: params.payoutId, category: "PAYOUT_REFUND" },
+        { idempotencyKey: params.idempotencyKey },
+      ],
+    },
+  });
+
+  if (existingRefund) {
+    return {
+      isDuplicate: true,
+      transaction: existingRefund,
+    };
+  }
+
+  await params.tx.wallet.update({
+    where: { id: params.walletId },
+    data: {
+      availableBalance: { increment: decimalAmount },
+      balance: { increment: decimalAmount },
+    },
+  });
+
+  const transaction = await params.tx.walletTransaction.create({
+    data: {
+      walletId: params.walletId,
+      payoutId: params.payoutId,
+      amount: decimalAmount,
+      type: "CREDIT",
+      category: "PAYOUT_REFUND",
+      idempotencyKey: params.idempotencyKey,
+      description: params.description,
+    },
+  });
+
+  return {
+    isDuplicate: false,
+    transaction,
+  };
 }

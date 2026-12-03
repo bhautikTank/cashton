@@ -105,6 +105,14 @@ export interface EmailTemplateDataMap {
     commissionAmount: string;
     notes?: string | null;
   };
+  ADMIN_ALERT_PAYOUT_SLA_BREACH: {
+    payoutId: string;
+    userId: string;
+    amount: string;
+    status: string;
+    ageHours: number;
+    slaHours: number;
+  };
   ADMIN_ALERT_TEST: {
     triggeredByEmail: string;
     environment: string;
@@ -450,6 +458,24 @@ export function renderEmailTemplate<T extends EmailTemplateName>(
         summary: `Conversion ${d.externalTransactionId} (${d.provider}) landed as NEEDS_CAMPAIGN_RULE and requires admin review.`,
         details,
         ctaLabel: "Review Conversions",
+        ctaPath: "/dashboard",
+      });
+    }
+
+    case "ADMIN_ALERT_PAYOUT_SLA_BREACH": {
+      const d = data as EmailTemplateDataMap["ADMIN_ALERT_PAYOUT_SLA_BREACH"];
+      return renderLayout({
+        heading: "Admin Alert: Payout SLA Breach",
+        summary: `Payout ${d.payoutId} has remained in status ${d.status} for ${d.ageHours} hours (exceeding the ${d.slaHours}-hour SLA).`,
+        details: [
+          { label: "Payout ID", value: d.payoutId },
+          { label: "User ID", value: d.userId },
+          { label: "Amount", value: `INR ${d.amount}` },
+          { label: "Current Status", value: d.status },
+          { label: "Age (Hours)", value: String(d.ageHours) },
+          { label: "SLA Threshold (Hours)", value: String(d.slaHours) },
+        ],
+        ctaLabel: "Review Payouts Queue",
         ctaPath: "/dashboard",
       });
     }

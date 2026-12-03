@@ -153,6 +153,9 @@ export async function runConcurrencyTests() {
     assert.strictEqual(txCount, 1);
 
     // Clean up
+    await prisma.notificationLog.deleteMany({
+      where: { OR: [{ userId: user.id }, { referenceId: cb.id }] },
+    });
     await prisma.walletTransaction.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashbackDebt.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashback.delete({ where: { id: cb.id } });
@@ -295,6 +298,9 @@ export async function runConcurrencyTests() {
     assert.strictEqual(releaseTxs.length, 1);
 
     // Clean up
+    await prisma.notificationLog.deleteMany({
+      where: { OR: [{ userId: user.id }, { referenceId: cb.id }] },
+    });
     await prisma.walletTransaction.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashbackDebt.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashback.delete({ where: { id: cb.id } });
@@ -461,6 +467,7 @@ export async function runConcurrencyTests() {
     assert.ok(zeroConv.reconciliationNotes?.includes("exhausted"));
 
     // Cleanup
+    await prisma.notificationLog.deleteMany({ where: { userId: user.id } });
     await prisma.conversion.deleteMany({
       where: { externalTransactionId: { in: [extId1, extId2, extId3] } },
     });
@@ -551,7 +558,14 @@ export async function runConcurrencyTests() {
     const totalDebt = debts.reduce((sum, d) => sum + Number(d.remainingAmount), 0);
     assert.strictEqual(totalDebt.toFixed(2), "60.00");
 
-    // Clean up
+    // Clean up (delete NotificationLog including admin debt alerts before deleting User)
+    const debtRefs = debts.map((d) => d.id);
+    await prisma.notificationLog.deleteMany({
+      where:
+        debtRefs.length > 0
+          ? { OR: [{ userId: user.id }, { referenceId: { in: debtRefs } }] }
+          : { userId: user.id },
+    });
     await prisma.walletTransaction.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashbackDebt.deleteMany({ where: { walletId: user.wallet.id } });
     await prisma.cashback.deleteMany({ where: { userId: user.id } });

@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { requireAdmin } from "@/src/lib/auth/rbac";
+import { requirePayoutOps } from "@/src/lib/auth/rbac";
 import { payoutQuerySchema } from "@/src/lib/validations/payout.schema";
 import { listPayouts } from "@/src/modules/payout/payout.service";
+import { handlePayoutRouteError } from "@/src/modules/payout/payout-route.helpers";
 
 export async function GET(request: Request) {
-  const authResult = await requireAdmin();
+  const authResult = await requirePayoutOps();
   if (!authResult.success) {
     return authResult.response;
   }
@@ -38,14 +39,7 @@ export async function GET(request: Request) {
       success: true,
       data: result,
     });
-  } catch (err: unknown) {
-    console.error("[AdminPayoutsAPI] Error fetching payouts:", err);
-    return NextResponse.json(
-      {
-        success: false,
-        message: "Failed to fetch payouts",
-      },
-      { status: 500 }
-    );
+  } catch (err) {
+    return handlePayoutRouteError(err, "[AdminPayoutsAPI] Error fetching payouts:", "Failed to fetch payouts");
   }
 }

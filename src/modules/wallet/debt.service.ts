@@ -439,25 +439,33 @@ export async function executeMultiStageReversal(
     reason?: string;
   }
 ) {
-  const cashback = await tx.cashback.findUnique({
+  const lookup = await tx.cashback.findUnique({
     where: { id: params.cashbackId },
-    include: { user: { include: { wallet: true } } },
+    select: {
+      id: true,
+      userId: true,
+      user: { select: { wallet: { select: { id: true } } } },
+    },
   });
 
-  if (!cashback) {
+  if (!lookup) {
     throw new Error(`Cashback ${params.cashbackId} not found`);
   }
-  const wallet = cashback.user?.wallet;
-  if (!wallet) {
-    throw new Error(`Wallet not found for user ${cashback.userId}`);
+  const walletId = lookup.user?.wallet?.id;
+  if (!walletId) {
+    throw new Error(`Wallet not found for user ${lookup.userId}`);
   }
 
-  // Lock the wallet row to serialize concurrent reversals and prevent race conditions on balance draw-down
-  await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${wallet.id} FOR UPDATE`;
+  // Canonical lock order: Wallet FOR UPDATE first, then Cashback FOR UPDATE (matches hold-back.service.ts)
+  await tx.$queryRaw`SELECT id FROM "Wallet" WHERE id = ${walletId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM "Cashback" WHERE id = ${params.cashbackId} FOR UPDATE`;
 
-  // Fetch fresh balances under the row lock
+  // Fetch fresh Wallet and Cashback balances strictly under both exclusive row locks
   const lockedWallet = await tx.wallet.findUniqueOrThrow({
-    where: { id: wallet.id },
+    where: { id: walletId },
+  });
+  const cashback = await tx.cashback.findUniqueOrThrow({
+    where: { id: params.cashbackId },
   });
 
   // Idempotency check: verify neither debt nor ledger entry exists for this eventKey across all stages
@@ -499,7 +507,7 @@ export async function executeMultiStageReversal(
   const fromHeld = Prisma.Decimal.min(remaining, cashback.heldAmount, lockedWallet.heldBalance);
   if (fromHeld.greaterThan(0)) {
     await tx.wallet.update({
-      where: { id: wallet.id },
+      where: { id: lockedWallet.id },
       data: {
         heldBalance: { decrement: fromHeld },
         balance: { decrement: fromHeld },
@@ -511,7 +519,7 @@ export async function executeMultiStageReversal(
     });
     await tx.walletTransaction.create({
       data: {
-        walletId: wallet.id,
+        walletId: lockedWallet.id,
         cashbackId: cashback.id,
         amount: fromHeld,
         type: "REVERSAL",
@@ -527,7 +535,7 @@ export async function executeMultiStageReversal(
   const fromAvail = Prisma.Decimal.min(remaining, lockedWallet.availableBalance);
   if (fromAvail.greaterThan(0)) {
     await tx.wallet.update({
-      where: { id: wallet.id },
+      where: { id: lockedWallet.id },
       data: {
         availableBalance: { decrement: fromAvail },
         balance: { decrement: fromAvail },
@@ -535,7 +543,7 @@ export async function executeMultiStageReversal(
     });
     await tx.walletTransaction.create({
       data: {
-        walletId: wallet.id,
+        walletId: lockedWallet.id,
         cashbackId: cashback.id,
         amount: fromAvail,
         type: "REVERSAL",
@@ -552,8 +560,8 @@ export async function executeMultiStageReversal(
   if (remaining.greaterThan(0)) {
     const debt = await tx.cashbackDebt.create({
       data: {
-        walletId: wallet.id,
-        userId: wallet.userId,
+        walletId: lockedWallet.id,
+        userId: lockedWallet.userId,
         originatingCashbackId: cashback.id,
         amount: remaining,
         remainingAmount: remaining,
@@ -565,7 +573,7 @@ export async function executeMultiStageReversal(
     createdDebtId = debt.id;
 
     await tx.wallet.update({
-      where: { id: wallet.id },
+      where: { id: lockedWallet.id },
       data: {
         debtBalance: { increment: remaining },
       },
@@ -573,7 +581,7 @@ export async function executeMultiStageReversal(
 
     await tx.walletTransaction.create({
       data: {
-        walletId: wallet.id,
+        walletId: lockedWallet.id,
         cashbackId: cashback.id,
         debtId: debt.id,
         amount: remaining,

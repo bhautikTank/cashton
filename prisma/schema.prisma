@@ -15,6 +15,7 @@ datasource db {
 enum UserRole {
   USER
   ADMIN
+  FINANCE
   SUPER_ADMIN
 }
 
@@ -29,6 +30,24 @@ enum PayoutStatus {
   PAID
   FAILED
   REJECTED
+  PENDING_VERIFICATION
+  UNDER_VERIFICATION
+  VERIFIED
+  APPROVED
+  CONFIRMED
+}
+
+enum PayoutRejectionReason {
+  INVALID_IFSC
+  NAME_MISMATCH
+  ACCOUNT_NOT_FOUND
+  PAN_INVALID
+  PAN_NAME_MISMATCH
+  DUPLICATE_ACCOUNT
+  SUSPICIOUS_ACTIVITY
+  BANK_TRANSFER_REJECTED
+  COOLDOWN_ACTIVE
+  OTHER
 }
 
 enum PayoutVerificationStatus {
@@ -126,6 +145,7 @@ enum NotificationType {
   ADMIN_ALERT_DEBT_CREATED
   ADMIN_ALERT_UNMATCHED_CONVERSION
   ADMIN_ALERT_NEEDS_CAMPAIGN_RULE
+  ADMIN_ALERT_PAYOUT_SLA_BREACH
   ADMIN_ALERT_TEST
 }
 
@@ -155,9 +175,15 @@ model User {
   conversions      Conversion[]
   debts            CashbackDebt[]    @relation("UserDebts")
   resolvedDebts    CashbackDebt[]    @relation("AdminDebtResolutions")
-  payouts          Payout[]
-  processedPayouts Payout[]          @relation("AdminPayoutProcessing")
-  notifications    NotificationLog[]
+  payouts               Payout[]
+  processedPayouts      Payout[]          @relation("AdminPayoutProcessing")
+  verifiedPayoutDetails PayoutDetails[]   @relation("AdminPayoutDetailsVerification")
+  verifiedPayouts       Payout[]          @relation("AdminPayoutVerification")
+  approvedPayouts       Payout[]          @relation("AdminPayoutApproval")
+  confirmedPayouts      Payout[]          @relation("AdminPayoutConfirmation")
+  exportedPayouts       Payout[]          @relation("AdminPayoutExports")
+  payoutExportLogs      PayoutExportLog[] @relation("AdminExportLogs")
+  notifications         NotificationLog[]
 }
 
 model Merchant {
@@ -189,17 +215,31 @@ model PayoutDetails {
   user                   User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
   accountHolderName      String?
   encryptedAccountNumber String?
+  bankAccountHash        String?                  @unique
   accountNumberLast4     String?
   ifscCode               String?
   bankName               String?
+  encryptedPan           String?
+  panHash                String?                  @unique
+  panLast4               String?
   upiId                  String?
-  payoutMethod           PayoutMethod             @default(UPI)
+  encryptionKeyVersion   String                   @default("v1")
+  payoutMethod           PayoutMethod             @default(BANK)
   status                 PayoutVerificationStatus @default(PENDING)
+  rejectionReasonCode    PayoutRejectionReason?
+  rejectionReasonDetails String?
+  verifiedByAdminId      String?
+  verifiedByAdmin        User?                    @relation("AdminPayoutDetailsVerification", fields: [verifiedByAdminId], references: [id], onDelete: Restrict)
+  verifiedAt             DateTime?
+  bankDetailsUpdatedAt   DateTime?
 
   createdAt              DateTime                 @default(now())
   updatedAt              DateTime                 @updatedAt
 
   @@index([userId])
+  @@index([status])
+  @@index([verifiedByAdminId])
+  @@index([encryptionKeyVersion])
 }
 
 model Cashback {
@@ -472,31 +512,69 @@ model CashbackDebt {
 }
 
 model Payout {
-  id                 String        @id @default(uuid())
-  userId             String
-  user               User          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  walletId           String
-  wallet             Wallet        @relation(fields: [walletId], references: [id], onDelete: Restrict)
-  amount             Decimal       @db.Decimal(10, 2)
-  status             PayoutStatus  @default(PENDING)
-  payoutMethod       PayoutMethod  @default(UPI)
-  destinationMasked  String?
-  provider           String        @default("MANUAL")
-  providerReference  String?
-  idempotencyKey     String?       @unique
-  failureReason      String?
-  processedByAdminId String?
-  processedByAdmin   User?         @relation("AdminPayoutProcessing", fields: [processedByAdminId], references: [id], onDelete: Restrict)
-  processedAt        DateTime?
-  createdAt          DateTime      @default(now())
-  updatedAt          DateTime      @updatedAt
+  id                  String                 @id @default(uuid())
+  userId              String
+  user                User                   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId            String
+  wallet              Wallet                 @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  amount              Decimal                @db.Decimal(10, 2)
+  status              PayoutStatus           @default(PENDING_VERIFICATION)
+  payoutMethod        PayoutMethod           @default(BANK)
+  destinationMasked   String?
+  panLast4            String?
+  provider            String                 @default("MANUAL")
+  providerReference   String?
+  utr                 String?                @unique
+  idempotencyKey      String?                @unique
+  failureReason       String?
+  rejectionReasonCode PayoutRejectionReason?
+  processedByAdminId  String?
+  processedByAdmin    User?                  @relation("AdminPayoutProcessing", fields: [processedByAdminId], references: [id], onDelete: Restrict)
+  processedAt         DateTime?
+  verifiedByAdminId   String?
+  verifiedByAdmin     User?                  @relation("AdminPayoutVerification", fields: [verifiedByAdminId], references: [id], onDelete: Restrict)
+  verifiedAt          DateTime?
+  approvedByAdminId   String?
+  approvedByAdmin     User?                  @relation("AdminPayoutApproval", fields: [approvedByAdminId], references: [id], onDelete: Restrict)
+  approvedAt          DateTime?
+  confirmedByAdminId  String?
+  confirmedByAdmin    User?                  @relation("AdminPayoutConfirmation", fields: [confirmedByAdminId], references: [id], onDelete: Restrict)
+  confirmedAt         DateTime?
+  exportedAt          DateTime?
+  exportedByAdminId   String?
+  exportedByAdmin     User?                  @relation("AdminPayoutExports", fields: [exportedByAdminId], references: [id], onDelete: Restrict)
+  exportBatchId       String?
+  exportCount         Int                    @default(0)
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
 
-  transactions       WalletTransaction[]
+  transactions        WalletTransaction[]
 
   @@index([userId, status])
   @@index([status])
   @@index([createdAt])
   @@index([processedByAdminId])
+  @@index([verifiedByAdminId])
+  @@index([approvedByAdminId])
+  @@index([confirmedByAdminId])
+  @@index([exportedByAdminId])
+  @@index([exportBatchId])
+}
+
+model PayoutExportLog {
+  id                String   @id @default(uuid())
+  batchCode         String   @unique
+  exportedByAdminId String
+  exportedByAdmin   User     @relation("AdminExportLogs", fields: [exportedByAdminId], references: [id], onDelete: Restrict)
+  payoutIds         String[]
+  rowCount          Int
+  totalAmount       Decimal  @db.Decimal(10, 2)
+  fileChecksum      String
+  notes             String?
+  createdAt         DateTime @default(now())
+
+  @@index([exportedByAdminId])
+  @@index([createdAt])
 }
 
 model NotificationLog {

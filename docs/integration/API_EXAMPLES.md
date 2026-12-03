@@ -70,9 +70,30 @@ export async function apiFetch<T>(
 ### Shared Domain Enums & Formatting Note
 
 ```typescript
-export type UserRole = "USER" | "ADMIN" | "SUPER_ADMIN";
-export type PayoutMethod = "BANK" | "UPI";
-export type PayoutStatus = "PENDING" | "PROCESSING" | "PAID" | "FAILED" | "REJECTED";
+export type UserRole = "USER" | "ADMIN" | "FINANCE" | "SUPER_ADMIN";
+export type PayoutMethod = "BANK" | "UPI"; // UPI deprecated & blocked by default (ENABLE_LEGACY_UPI_PAYOUTS="false")
+export type PayoutStatus =
+  | "PENDING_VERIFICATION"
+  | "UNDER_VERIFICATION"
+  | "VERIFIED"
+  | "APPROVED"
+  | "CONFIRMED"
+  | "FAILED"
+  | "REJECTED"
+  | "PENDING"
+  | "PROCESSING"
+  | "PAID";
+export type PayoutRejectionReason =
+  | "INVALID_IFSC"
+  | "NAME_MISMATCH"
+  | "ACCOUNT_NOT_FOUND"
+  | "PAN_INVALID"
+  | "PAN_NAME_MISMATCH"
+  | "DUPLICATE_ACCOUNT"
+  | "SUSPICIOUS_ACTIVITY"
+  | "BANK_TRANSFER_REJECTED"
+  | "COOLDOWN_ACTIVE"
+  | "OTHER";
 export type PayoutVerificationStatus = "PENDING" | "VERIFIED" | "REJECTED";
 export type WalletTransactionType = "CREDIT" | "DEBIT" | "REVERSAL" | "ADJUSTMENT";
 export type WalletTransactionCategory =
@@ -258,16 +279,17 @@ export interface PaginationMeta {
 }
 ```
 
-### 4.2 `POST /api/users/payout-details` — `IMPLEMENTED`, `TESTED`
+### 4.2 `POST /api/users/payout-details` — `IN DEVELOPMENT`, `PARTIALLY TESTED` *(Bank-transfer + mandatory individual PAN)*
 
-**Request:**
+**Request (`payoutMethod: "UPI"` returns `400 LEGACY_UPI_DISABLED` by default):**
 ```json
 {
   "payoutMethod": "BANK",
   "accountHolderName": "Aarav Mehta",
   "accountNumber": "12345678901234",
   "ifscCode": "HDFC0001234",
-  "bankName": "HDFC Bank"
+  "bankName": "HDFC Bank",
+  "pan": "ABCPE1234F"
 }
 ```
 
@@ -278,17 +300,25 @@ export interface PaginationMeta {
   "message": "Payout details saved successfully",
   "payoutDetails": {
     "id": "55555555-5555-4555-8555-555555555555",
+    "userId": "11111111-1111-4111-8111-111111111111",
     "payoutMethod": "BANK",
     "accountHolderName": "Aarav Mehta",
     "accountNumberMasked": "••••••••••1234",
     "accountNumberLast4": "1234",
     "ifscCode": "HDFC0001234",
     "bankName": "HDFC Bank",
+    "panMasked": "••••••234F",
+    "panLast4": "234F",
     "upiId": null,
     "upiIdMasked": null,
     "status": "PENDING",
+    "rejectionReasonCode": null,
+    "rejectionReasonDetails": null,
+    "verifiedByAdminId": null,
+    "verifiedAt": null,
+    "bankDetailsUpdatedAt": "2026-12-02T10:25:00.000Z",
     "createdAt": "2026-11-30T10:25:00.000Z",
-    "updatedAt": "2026-11-30T10:25:00.000Z"
+    "updatedAt": "2026-12-02T10:25:00.000Z"
   }
 }
 ```
@@ -323,7 +353,7 @@ export interface PaginationMeta {
 }
 ```
 
-### 4.4 `POST /api/wallet/withdrawals` — `IMPLEMENTED`, `PARTIALLY TESTED` *(DB/service tested; HTTP wrapper not isolated; blocked in UI flow until `GAP-01` is implemented)*
+### 4.4 `POST /api/wallet/withdrawals` — `IN DEVELOPMENT`, `PARTIALLY TESTED` *(service & concurrency verified in `8-withdrawal-payout` & `test-payout-redesign`; HTTP wrapper unisolated)*
 
 **Request:**
 ```json
@@ -344,17 +374,30 @@ export interface PaginationMeta {
     "userId": "11111111-1111-4111-8111-111111111111",
     "walletId": "99999999-9999-4999-8999-999999999999",
     "amount": "500",
-    "status": "PENDING",
+    "status": "PENDING_VERIFICATION",
     "payoutMethod": "BANK",
     "destinationMasked": "HDFC Bank ****1234",
+    "panLast4": "234F",
     "provider": "MANUAL",
     "providerReference": null,
+    "utr": null,
     "idempotencyKey": "wd_77777777-7777-4777-8777-777777777777",
     "failureReason": null,
+    "rejectionReasonCode": null,
     "processedByAdminId": null,
     "processedAt": null,
-    "createdAt": "2026-11-30T11:00:00.000Z",
-    "updatedAt": "2026-11-30T11:00:00.000Z",
+    "verifiedByAdminId": null,
+    "verifiedAt": null,
+    "approvedByAdminId": null,
+    "approvedAt": null,
+    "confirmedByAdminId": null,
+    "confirmedAt": null,
+    "exportedAt": null,
+    "exportedByAdminId": null,
+    "exportBatchId": null,
+    "exportCount": 0,
+    "createdAt": "2026-12-02T11:00:00.000Z",
+    "updatedAt": "2026-12-02T11:00:00.000Z",
     "transactions": []
   }
 }
@@ -408,10 +451,21 @@ export interface PaginationMeta {
 }
 ```
 
-### 5.3 Admin Payout State Flow (`PARTIALLY TESTED`: HTTP RBAC & DB services tested)
-1. `POST /api/admin/payouts/<id>/approve` with `{}` (`PENDING -> PROCESSING`).
-2. `POST /api/admin/payouts/<id>/complete` with `{ "providerReference": "UTR261130123456789" }` (`PROCESSING -> PAID`).
-3. `POST /api/admin/payouts/<id>/reject` with `{ "reason": "IFSC mismatch" }` (`PENDING|PROCESSING -> REJECTED` + atomic `PAYOUT_REFUND`).
+### 5.3 Admin KYC Verification & 2-Actor Maker-Checker Payout Flow (`IN DEVELOPMENT`, `PARTIALLY TESTED`)
+1. **User Bank + PAN KYC (`requireAdmin`):**
+   - `GET /api/admin/payout-details?status=PENDING&page=1&limit=20`
+   - `POST /api/admin/payout-details/<detailsId>/verify` (`PENDING -> VERIFIED`) OR `/reject` with `{ "reasonCode": "PAN_NAME_MISMATCH", "reasonDetails": "Name differs from PAN" }`.
+2. **Payout Verification & Maker Approval (`requireAdmin` — single admin may verify and approve):**
+   - `POST /api/admin/payouts/<id>/start-verification` (`PENDING_VERIFICATION -> UNDER_VERIFICATION`)
+   - `POST /api/admin/payouts/<id>/verify` (`UNDER_VERIFICATION -> VERIFIED`)
+   - `POST /api/admin/payouts/<id>/approve` with `{}` (`VERIFIED -> APPROVED`; enforces elapsed 24h cooldown)
+3. **Audited CSV Export (`requirePayoutOps` — `ADMIN | FINANCE | SUPER_ADMIN`):**
+   - `POST /api/admin/payouts/export` with `{ "onlyUnexported": true, "notes": "NEFT batch 1" }` -> `200 text/csv` attachment + `X-Export-Batch-Id`, `X-Export-Checksum`, `X-Export-Log-Id` headers (`409 REEXPORT_CONFIRMATION_REQUIRED` if already exported unless `"force": true`).
+4. **Finance Checker Settlement (`requireFinanceChecker` — `FINANCE | SUPER_ADMIN`, strictly distinct `actorId !== approvedByAdminId`):**
+   - `POST /api/admin/payouts/<id>/confirm` with `{ "utr": "HDFCN261202123456" }` (`APPROVED -> CONFIRMED`).
+   - OR `POST /api/admin/payouts/<id>/fail` with `{ "reason": "Beneficiary account closed", "reasonCode": "BANK_TRANSFER_REJECTED" }` (`APPROVED -> FAILED` + atomic `PAYOUT_REFUND`).
+5. **Pre-Settlement Admin Rejection (`requireAdmin` only — `FINANCE` forbidden `403`):**
+   - `POST /api/admin/payouts/<id>/reject` with `{ "reason": "Suspicious pattern", "reasonCode": "SUSPICIOUS_ACTIVITY" }` (`-> REJECTED` + atomic `PAYOUT_REFUND`).
 
 ### 5.4 `POST /api/admin/debts/[id]/resolve` — `IMPLEMENTED`, `PARTIALLY TESTED`
 ```json

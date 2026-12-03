@@ -265,7 +265,17 @@ export async function runStateMachineWorkflowTests() {
     assert.strictEqual(updatedDebt.status, "OPEN");
   });
 
-  // Cleanup test records
+  // Cleanup test records (NotificationLog before User because userId uses onDelete: SetNull)
+  const smDebtIds = (
+    await prisma.cashbackDebt.findMany({ where: { walletId: user.wallet.id }, select: { id: true } })
+  ).map((d) => d.id);
+  const smCashbackIds = (
+    await prisma.cashback.findMany({ where: { userId: user.id }, select: { id: true } })
+  ).map((c) => c.id);
+  const smRefs = [...smDebtIds, ...smCashbackIds];
+  await prisma.notificationLog.deleteMany({
+    where: smRefs.length > 0 ? { OR: [{ userId: user.id }, { referenceId: { in: smRefs } }] } : { userId: user.id },
+  });
   await prisma.walletTransaction.deleteMany({ where: { walletId: user.wallet.id } });
   await prisma.cashbackDebt.deleteMany({ where: { walletId: user.wallet.id } });
   await prisma.cashback.deleteMany({ where: { userId: user.id } });
@@ -383,6 +393,9 @@ export async function runStateMachineWorkflowTests() {
     assert.strictEqual(fcWalletAfterDup.heldBalance.toFixed(2), "150.00"); // Unchanged!
 
     // Cleanup
+    await prisma.notificationLog.deleteMany({
+      where: { OR: [{ userId: fcUser.id }, { referenceId: conv.cashbackId }] },
+    });
     await prisma.walletTransaction.deleteMany({ where: { walletId: fcUser.wallet.id } });
     await prisma.conversion.delete({ where: { id: conv.id } });
     await prisma.cashback.delete({ where: { id: conv.cashbackId } });
@@ -475,6 +488,7 @@ export async function runStateMachineWorkflowTests() {
     assert.strictEqual(w.availableBalance.toFixed(2), "0.00");
 
     // Cleanup
+    await prisma.notificationLog.deleteMany({ where: { userId: user.id } });
     await prisma.conversion.delete({ where: { id: conv.id } });
     await prisma.cashback.delete({ where: { id: conv.cashbackId } });
     await prisma.affiliateClick.delete({ where: { id: click.id } });
@@ -566,6 +580,7 @@ export async function runStateMachineWorkflowTests() {
     assert.strictEqual(w.availableBalance.toFixed(2), "0.00");
 
     // Cleanup
+    await prisma.notificationLog.deleteMany({ where: { userId: user.id } });
     await prisma.conversion.delete({ where: { id: conv.id } });
     await prisma.cashback.delete({ where: { id: conv.cashbackId } });
     await prisma.affiliateClick.delete({ where: { id: click.id } });
@@ -727,6 +742,11 @@ export async function runStateMachineWorkflowTests() {
     );
 
     // Cleanup
+    await prisma.notificationLog.deleteMany({
+      where: initial.cashbackId
+        ? { OR: [{ userId: matUser.id }, { referenceId: initial.cashbackId }] }
+        : { userId: matUser.id },
+    });
     await prisma.walletTransaction.deleteMany({ where: { walletId: matUser.wallet.id } });
     await prisma.conversion.delete({ where: { id: initial.conversionId } });
     if (initial.cashbackId) {
