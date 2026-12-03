@@ -12,8 +12,10 @@ export const ROUTES = {
   deals: "/deals",
   howItWorks: "/how-it-works",
   howCashbackWorks: "/how-cashback-works",
-  help: "/help",
-  wallet: "/wallet",
+  // Get Help page (FAQs). The old /help URL permanently redirects here (src/app/help/page.tsx).
+  help: "/gethelp",
+  // The navbar Wallet button opens the My Earnings wallet section.
+  wallet: "/my-earnings",
   login: "/login",
   coupons: "/coupons",
   about: "/about",
@@ -29,7 +31,7 @@ export const storeHref = (slug: string) => `${ROUTES.stores}/${slug}`;
  * Links to any other route skip prefetching, so placeholder routes don't
  * trigger background 404 requests (and console errors) on every page load.
  */
-const IMPLEMENTED_ROUTES: ReadonlySet<string> = new Set([ROUTES.home]);
+const IMPLEMENTED_ROUTES: ReadonlySet<string> = new Set([ROUTES.home, ROUTES.wallet, ROUTES.help, ROUTES.login]);
 
 /** `prefetch` prop value for a <Link>: default for built pages, off for placeholders. */
 export const prefetchFor = (href: string): false | undefined =>
@@ -48,7 +50,6 @@ export const NAV_LINKS: readonly NavLink[] = [
   { label: "Stores", href: ROUTES.stores },
   { label: "Deals", href: ROUTES.deals },
   { label: "How It Works", href: ROUTES.howItWorks },
-  { label: "How Cashback Works", href: ROUTES.howCashbackWorks },
   { label: "Help", href: ROUTES.help },
 ];
 
@@ -76,10 +77,10 @@ export const CATEGORY_MENU: readonly MenuColumn[] = [
     links: [
       { label: "Fashion", href: categoryHref("fashion") },
       { label: "Electronics", href: categoryHref("electronics") },
-      { label: "Beauty", href: categoryHref("beauty") },
+      { label: "Beauty & Grooming", href: categoryHref("beauty-grooming") },
       { label: "Travel", href: categoryHref("travel") },
       { label: "Home & Kitchen", href: categoryHref("home-kitchen") },
-      { label: "Grocery", href: categoryHref("food-grocery") },
+      { label: "Hosting & Domain", href: categoryHref("hosting-domain") },
     ],
   },
   {
@@ -104,6 +105,17 @@ export const CATEGORY_MENU: readonly MenuColumn[] = [
       { label: "Beauty", href: productDealsHref("beauty") },
     ],
   },
+];
+
+/**
+ * Categories kept out of the mega menu and the mobile menu on purpose.
+ * Not rendered anywhere yet: list them on the "See all categories" page
+ * (ROUTES.categories) once that page is built.
+ */
+export const MORE_CATEGORIES: readonly NavLink[] = [
+  { label: "Grocery", href: categoryHref("food-grocery") },
+  { label: "Footwear", href: categoryHref("footwear") },
+  { label: "Accessories", href: categoryHref("accessories") },
 ];
 
 /** Footer links of the Categories mega menu. */

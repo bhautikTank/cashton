@@ -7,6 +7,7 @@ import { ChevronDown, Menu, X } from "lucide-react";
 
 import { CATEGORY_MENU, CATEGORY_MENU_FOOTER, NAV_LINKS, isActivePath, prefetchFor } from "@/config/navigation";
 import { AuthLink, WalletLink } from "./HeaderActions";
+import { useAuthStatus } from "./useAuthStatus";
 
 /**
  * Mobile hamburger + slide-down panel (below md).
@@ -20,6 +21,7 @@ export default function MobileMenu() {
   const panelId = useId();
   const categoriesId = useId();
   const pathname = usePathname();
+  const authStatus = useAuthStatus();
 
   const close = () => {
     setOpen(false);
@@ -179,7 +181,12 @@ export default function MobileMenu() {
           </ul>
         </nav>
 
-        <div className="mt-4 grid grid-cols-2 gap-3 border-t border-brand-section pt-4">
+        {/* Wallet + Logout side by side when signed in; Login / Sign up full width when signed out. */}
+        <div
+          className={`mt-4 grid gap-3 border-t border-brand-section pt-4 ${
+            authStatus === "authenticated" ? "grid-cols-2" : "grid-cols-1"
+          }`}
+        >
           <WalletLink onNavigate={close} className="h-12 text-[15px]" />
           <AuthLink onNavigate={close} className="h-12 text-[15px]" />
         </div>
